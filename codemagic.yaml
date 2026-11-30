@@ -25,6 +25,12 @@ workflows:
                   PRODUCT_BUNDLE_IDENTIFIER: com.eizley.rinkreplaycapture
                   GENERATE_INFOPLIST_FILE: YES
                   SWIFT_VERSION: "5.0"
+                  INFOPLIST_KEY_NSCameraUsageDescription: "Record hockey games and control the gimbal."
+                  INFOPLIST_KEY_NSMicrophoneUsageDescription: "Record hockey game audio."
+                  INFOPLIST_KEY_UIFileSharingEnabled: YES
+                  INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace: YES
+                  MARKETING_VERSION: "3.0"
+                  CURRENT_PROJECT_VERSION: "3"
           EOF
           xcodegen generate
       - name: Compile iOS prototype
@@ -38,5 +44,10 @@ workflows:
             CODE_SIGNING_ALLOWED=NO \
             -derivedDataPath build \
             build
+      - name: Package IPA
+        script: |
+          mkdir -p Payload
+          cp -R build/Build/Products/Debug-iphoneos/RinkReplayCapture.app Payload/
+          zip -qry RinkReplayCapture.ipa Payload
     artifacts:
-      - build/Build/Products/**/*.app
+      - RinkReplayCapture.ipa
