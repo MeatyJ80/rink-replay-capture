@@ -1,17 +1,28 @@
 import SwiftUI
+import UIKit
 
 struct ContentView: View {
     @EnvironmentObject private var dock: DockController
     @StateObject private var camera = CameraController()
-    @State private var speed = 0.05
+    @StateObject private var board = ScoreboardController()
+
     @Environment(\.scenePhase) private var scenePhase
 
-    var cameraBusy: Bool {
+    @State private var showControls = true
+    @State private var showSettings = false
+    @State private var showScoreSettings = false
+    @State private var showLiveInfo = false
+    @State private var showAIInfo = false
+    @State private var zoomStart: CGFloat = 1
+    @State private var zooming = false
+
+    private var cameraBusy: Bool {
         camera.isRecording || camera.isFinalizing
     }
 
-    var recordingTime: String {
+    private var recordingTime: String {
         let seconds = camera.elapsedTime
+
         return String(
             format: "%02d:%02d:%02d",
             seconds / 3600,
@@ -21,314 +32,524 @@ struct ContentView: View {
     }
 
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(spacing: 18) {
+        GeometryReader { geometry in
+            let landscape =
+                geometry.size.width > geometry.size.height
 
-                    Label(
-                        dock.status,
-                        systemImage: dock.isConnected
-                            ? "checkmark.circle.fill"
-                            : "antenna.radiowaves.left.and.right"
-                    )
-                    .foregroundStyle(
-                        dock.isConnected
-                            ? Color.green : Color.secondary
-                    )
+            ZStack {
+                Color.black.ignoresSafeArea()
 
-                    ZStack(alignment: .topLeading) {
-                        CameraPreview(session: camera.session)
-                            .frame(height: 260)
-                            .background(Color.black)
-                            .clipShape(
-                                RoundedRectangle(cornerRadius: 16)
-                            )
-
-                        if camera.isRecording {
-                            HStack(spacing: 6) {
-                                Circle()
-                                    .fill(Color.red)
-                                    .frame(width: 10, height: 10)
-
-                                Text("REC \(recordingTime)")
-                                    .monospacedDigit()
-                                    .font(.caption.bold())
-                            }
-                            .foregroundStyle(.white)
-                            .padding(8)
-                            .background(.black.opacity(0.7))
-                            .clipShape(Capsule())
-                            .padding(12)
-                        }
-                    }
-
-                    Text(camera.actualQuality)
-                        .font(.caption.bold())
-
-                    Text(camera.status)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-
-                    HStack(spacing: 35) {
-                        Button {
-                            camera.switchCamera()
-                        } label: {
-                            VStack {
-                                Image(systemName: "camera.rotate")
-                                    .font(.title2)
-                                Text("Flip")
-                                    .font(.caption)
-                            }
-                        }
-                        .disabled(
-                            cameraBusy ||
-                            camera.status != "Camera active"
-                        )
-
-                        Button {
-                            camera.toggleRecording()
-                        } label: {
-                            VStack(spacing: 6) {
-                                ZStack {
-                                    Circle()
-                                        .stroke(Color.red, lineWidth: 3)
-                                        .frame(width: 76, height: 76)
-
-                                    RoundedRectangle(
-                                        cornerRadius:
-                                            camera.isRecording ? 6 : 30
-                                    )
-                                    .fill(Color.red)
-                                    .frame(
-                                        width:
-                                            camera.isRecording ? 30 : 60,
-                                        height:
-                                            camera.isRecording ? 30 : 60
-                                    )
+                CameraPreview(session: camera.session)
+                    .ignoresSafeArea()
+                    .contentShape(Rectangle())
+                    .gesture(
+                        MagnifyGesture()
+                            .onChanged { value in
+                                if !zooming {
+                                    zoomStart = camera.zoomFactor
+                                    zooming = true
                                 }
 
-                                Text(
-                                    camera.isFinalizing
-                                        ? "Saving..."
-                                        : camera.isRecording
-                                            ? "Stop" : "Record"
+                                camera.setZoom(
+                                    zoomStart * value.magnification
                                 )
-                                .font(.caption.bold())
+                            }
+                            .onEnded { _ in
+                                zooming = false
+                            }
+                    )
+                    .simultaneousGesture(
+                        TapGesture().onEnded {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                showControls.toggle()
                             }
                         }
-                        .buttonStyle(.plain)
-                        .disabled(
-                            camera.isFinalizing ||
-                            (!camera.isRecording &&
-                             camera.status != "Camera active")
-                        )
+                    )
 
-                        VStack {
-                            Image(systemName: "dot.radiowaves.left.and.right")
-                                .font(.title2)
-                            Text("Live")
-                                .font(.caption)
-                            Text("Coming soon")
-                                .font(.system(size: 9))
-                        }
-                        .foregroundStyle(.secondary)
+                VStack(spacing: 8) {
+                    if board.showScoreboard {
+                        ScoreboardView(board: board)
                     }
 
+                    if showControls || cameraBusy {
+                        statusBar
+                    }
+
+                    Spacer(minLength: 0)
+
+                    if showControls {
+                        if landscape {
+                            landscapeControls
+                        } else {
+                            portraitControls
+                        }
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+            }
+        }
+        .preferredColorScheme(.dark)
+        .statusBarHidden(true)
+        .persistentSystemOverlays(.hidden)
+        .sheet(isPresented: $showSettings) {
+            settingsView
+        }
+        .sheet(isPresented: $showScoreSettings) {
+            ScoreboardSettingsView(board: board)
+        }
+        .alert(
+            "Livestreaming",
+            isPresented: $showLiveInfo
+        ) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("RTMP streaming is coming in the next development stage.")
+        }
+        .alert(
+            "Hockey AI",
+            isPresented: $showAIInfo
+        ) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("Hockey-specific AI and RinkScan are not active yet. Apple tracking and manual mode are available.")
+        }
+        .task {
+            UIApplication.shared.isIdleTimerDisabled = true
+            await camera.start()
+            dock.startMonitoring()
+        }
+        .onDisappear {
+            UIApplication.shared.isIdleTimerDisabled = false
+
+            Task {
+                await dock.stop()
+            }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active {
+                UIApplication.shared.isIdleTimerDisabled = true
+
+                Task {
+                    await camera.start()
+                    dock.startMonitoring()
+                }
+            } else if phase == .background {
+                UIApplication.shared.isIdleTimerDisabled = false
+                camera.stop()
+                board.stopClock()
+
+                Task {
+                    await dock.stop()
+                }
+            }
+        }
+    }
+
+    private var statusBar: some View {
+        HStack(spacing: 8) {
+            Label(
+                dock.isConnected ? "Gimbal" : "No gimbal",
+                systemImage: dock.isConnected
+                    ? "checkmark.circle.fill"
+                    : "exclamationmark.circle"
+            )
+            .foregroundStyle(
+                dock.isConnected ? Color.green : Color.orange
+            )
+
+            Spacer(minLength: 4)
+
+            if camera.isRecording {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(Color.red)
+                        .frame(width: 8, height: 8)
+
+                    Text(recordingTime)
+                        .monospacedDigit()
+                }
+                .foregroundStyle(.red)
+            } else if camera.isFinalizing {
+                Text("Saving...")
+            }
+
+            Spacer(minLength: 4)
+
+            Text(camera.actualQuality)
+                .lineLimit(1)
+                .minimumScaleFactor(0.5)
+        }
+        .font(.caption2.bold())
+        .foregroundStyle(.white)
+        .padding(8)
+        .background(
+            Color.black.opacity(0.65),
+            in: RoundedRectangle(cornerRadius: 8)
+        )
+    }
+
+    private var landscapeControls: some View {
+        HStack(alignment: .bottom, spacing: 12) {
+            VStack(alignment: .leading, spacing: 10) {
+                trackingMenu
+
+                controlButton(
+                    "scoreboard",
+                    title: "Score"
+                ) {
+                    showScoreSettings = true
+                }
+            }
+
+            Spacer(minLength: 0)
+
+            zoomControls
+
+            Spacer(minLength: 0)
+
+            VStack(spacing: 12) {
+                controlButton(
+                    "gearshape",
+                    title: "Settings"
+                ) {
+                    showSettings = true
+                }
+
+                recordButton
+
+                controlButton(
+                    "dot.radiowaves.left.and.right",
+                    title: "Live"
+                ) {
+                    showLiveInfo = true
+                }
+            }
+        }
+    }
+
+    private var portraitControls: some View {
+        VStack(spacing: 18) {
+            trackingMenu
+
+            zoomControls
+
+            HStack(spacing: 24) {
+                controlButton(
+                    "scoreboard",
+                    title: "Score"
+                ) {
+                    showScoreSettings = true
+                }
+
+                controlButton(
+                    "gearshape",
+                    title: "Settings"
+                ) {
+                    showSettings = true
+                }
+
+                recordButton
+
+                controlButton(
+                    "dot.radiowaves.left.and.right",
+                    title: "Live"
+                ) {
+                    showLiveInfo = true
+                }
+            }
+        }
+        .padding(.bottom, 12)
+    }
+
+    private var trackingMenu: some View {
+        Menu {
+            Button {
+                showAIInfo = true
+            } label: {
+                Label(
+                    "Hockey AI - Coming Soon",
+                    systemImage: "brain"
+                )
+            }
+
+            Button {
+                Task {
+                    await dock.setSystemTracking(true)
+                }
+            } label: {
+                Label(
+                    "Apple Tracking",
+                    systemImage: "person.crop.rectangle"
+                )
+            }
+
+            Button {
+                Task {
+                    await dock.setSystemTracking(false)
+                    await dock.stop()
+                }
+            } label: {
+                Label(
+                    "Manual / Override",
+                    systemImage: "hand.raised"
+                )
+            }
+
+            Button {
+                dock.startMonitoring()
+            } label: {
+                Label(
+                    "Reconnect Gimbal",
+                    systemImage: "arrow.clockwise"
+                )
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Image(
+                    systemName: dock.isSystemTracking
+                        ? "scope"
+                        : "hand.raised"
+                )
+
+                Text(
+                    !dock.isConnected
+                        ? "NO GIMBAL"
+                        : dock.isSystemTracking
+                            ? "APPLE AUTO"
+                            : "MANUAL"
+                )
+            }
+            .font(.caption.bold())
+            .foregroundStyle(.white)
+            .padding(12)
+            .background(
+                Color.black.opacity(0.75),
+                in: Capsule()
+            )
+        }
+    }
+
+    private var zoomControls: some View {
+        HStack(spacing: 8) {
+            ForEach(
+                [1.0, 2.0, 3.0, 5.0],
+                id: \.self
+            ) { factor in
+                Button {
+                    camera.setZoom(CGFloat(factor))
+                } label: {
+                    Text("\(Int(factor))x")
+                        .font(.caption.bold())
+                        .foregroundStyle(
+                            abs(
+                                camera.zoomFactor - CGFloat(factor)
+                            ) < 0.15
+                                ? Color.yellow
+                                : Color.white
+                        )
+                        .frame(width: 38, height: 38)
+                        .background(
+                            Color.black.opacity(0.5),
+                            in: Circle()
+                        )
+                }
+                .buttonStyle(.plain)
+            }
+
+            Text(
+                String(
+                    format: "%.1fx",
+                    Double(camera.zoomFactor)
+                )
+            )
+            .font(.caption2.monospacedDigit())
+            .foregroundStyle(.white)
+        }
+        .padding(5)
+        .background(
+            Color.black.opacity(0.65),
+            in: Capsule()
+        )
+    }
+
+    private var recordButton: some View {
+        Button {
+            camera.toggleRecording()
+        } label: {
+            VStack(spacing: 4) {
+                ZStack {
+                    Circle()
+                        .stroke(Color.white, lineWidth: 3)
+                        .frame(width: 64, height: 64)
+
+                    RoundedRectangle(
+                        cornerRadius: camera.isRecording ? 6 : 28
+                    )
+                    .fill(Color.red)
+                    .frame(
+                        width: camera.isRecording ? 28 : 52,
+                        height: camera.isRecording ? 28 : 52
+                    )
+                }
+
+                Text(
+                    camera.isFinalizing
+                        ? "Saving"
+                        : camera.isRecording
+                            ? "Stop"
+                            : "Record"
+                )
+                .font(.caption2.bold())
+                .foregroundStyle(.white)
+            }
+        }
+        .buttonStyle(.plain)
+        .disabled(
+            camera.isFinalizing ||
+            (!camera.isRecording &&
+             camera.status != "Camera active")
+        )
+    }
+
+    private func controlButton(
+        _ symbol: String,
+        title: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            VStack(spacing: 4) {
+                Image(systemName: symbol)
+                    .font(.system(size: 20))
+                    .frame(width: 42, height: 42)
+                    .background(
+                        Color.black.opacity(0.7),
+                        in: Circle()
+                    )
+
+                Text(title)
+                    .font(.caption2.bold())
+            }
+            .foregroundStyle(.white)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var settingsView: some View {
+        NavigationStack {
+            Form {
+                Section("Recording") {
+                    Picker(
+                        "Resolution",
+                        selection: $camera.resolution
+                    ) {
+                        Text("720p").tag("720p")
+                        Text("1080p").tag("1080p")
+                        Text("4K").tag("4K")
+                    }
+
+                    Picker(
+                        "Frame rate",
+                        selection: $camera.frameRate
+                    ) {
+                        Text("30 FPS").tag(30)
+                        Text("60 FPS").tag(60)
+                    }
+
+                    Toggle(
+                        "Record audio",
+                        isOn: $camera.audioEnabled
+                    )
+
+                    Button("Apply Camera Settings") {
+                        Task {
+                            await camera.start()
+                        }
+                    }
+
+                    Button("Switch Camera") {
+                        camera.switchCamera()
+                    }
+                }
+                .disabled(cameraBusy)
+
+                Section("Scoreboard") {
+                    Toggle(
+                        "Show scoreboard",
+                        isOn: $board.showScoreboard
+                    )
+
+                    Text("Embedded video graphics are not active yet.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Section("Gimbal") {
+                    Text(dock.status)
+
+                    Button("Reconnect Gimbal") {
+                        dock.startMonitoring()
+                    }
+
+                    Button("Stop Gimbal Movement") {
+                        Task {
+                            await dock.setSystemTracking(false)
+                            await dock.stop()
+                        }
+                    }
+                }
+
+                Section("Recordings") {
                     if let recording = camera.lastRecording {
                         ShareLink(item: recording) {
                             Label(
                                 "Share Last Recording",
                                 systemImage: "square.and.arrow.up"
                             )
-                            .frame(maxWidth: .infinity)
                         }
-                        .buttonStyle(.borderedProminent)
-
-                        Text(recording.lastPathComponent)
-                            .font(.caption2)
+                    } else {
+                        Text("No recent recording")
                             .foregroundStyle(.secondary)
                     }
-
-                    GroupBox("Recording Settings") {
-                        VStack(spacing: 12) {
-                            Picker(
-                                "Resolution",
-                                selection: $camera.resolution
-                            ) {
-                                Text("720p").tag("720p")
-                                Text("1080p").tag("1080p")
-                                Text("4K").tag("4K")
-                            }
-                            .pickerStyle(.segmented)
-
-                            Picker(
-                                "Frame rate",
-                                selection: $camera.frameRate
-                            ) {
-                                Text("30 FPS").tag(30)
-                                Text("60 FPS").tag(60)
-                            }
-                            .pickerStyle(.segmented)
-
-                            Toggle(
-                                "Record game audio",
-                                isOn: $camera.audioEnabled
-                            )
-
-                            Button("Apply Camera Settings") {
-                                Task {
-                                    await camera.start()
-                                }
-                            }
-                            .buttonStyle(.bordered)
-                        }
-                        .disabled(cameraBusy)
-                    }
-
-                    GroupBox("Gimbal Controls") {
-                        VStack(spacing: 12) {
-                            Button {
-                                dock.startMonitoring()
-                            } label: {
-                                Label(
-                                    "Check Gimbal Connection",
-                                    systemImage: "arrow.clockwise"
-                                )
-                            }
-                            .buttonStyle(.bordered)
-
-                            Toggle(
-                                "Apple automatic tracking",
-                                isOn: Binding(
-                                    get: { dock.isSystemTracking },
-                                    set: { value in
-                                        Task {
-                                            await dock.setSystemTracking(value)
-                                        }
-                                    }
-                                )
-                            )
-                            .disabled(!dock.isConnected)
-
-                            VStack(spacing: 8) {
-                                Text("Manual motor speed")
-
-                                Slider(
-                                    value: $speed,
-                                    in: 0.05...0.35
-                                )
-
-                                HoldMotionButton(
-                                    symbol: "arrow.up",
-                                    pan: 0,
-                                    tilt: -1,
-                                    speed: speed
-                                )
-
-                                HStack {
-                                    HoldMotionButton(
-                                        symbol: "arrow.left",
-                                        pan: -1,
-                                        tilt: 0,
-                                        speed: speed
-                                    )
-
-                                    HoldMotionButton(
-                                        symbol: "stop.fill",
-                                        pan: 0,
-                                        tilt: 0,
-                                        speed: speed
-                                    )
-
-                                    HoldMotionButton(
-                                        symbol: "arrow.right",
-                                        pan: 1,
-                                        tilt: 0,
-                                        speed: speed
-                                    )
-                                }
-
-                                HoldMotionButton(
-                                    symbol: "arrow.down",
-                                    pan: 0,
-                                    tilt: 1,
-                                    speed: speed
-                                )
-                            }
-                            .disabled(
-                                !dock.isConnected ||
-                                dock.isSystemTracking
-                            )
-                        }
-                    }
-
-                    Text("Rink Replay Capture V3")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
                 }
-                .padding()
+
+                Section("Development") {
+                    Label(
+                        "RinkScan - Planned",
+                        systemImage: "viewfinder"
+                    )
+
+                    Label(
+                        "Hockey AI - Planned",
+                        systemImage: "brain"
+                    )
+
+                    Label(
+                        "RTMP Streaming - Planned",
+                        systemImage: "antenna.radiowaves.left.and.right"
+                    )
+
+                    Label(
+                        "Instant Replay - Planned",
+                        systemImage: "backward.end"
+                    )
+                }
+
+                Section {
+                    Text("Rink Replay Capture V3.1")
+                    Text(camera.status)
+                        .font(.caption)
+                }
             }
-            .navigationTitle("Rink Replay")
-            .task {
-                await camera.start()
-                dock.startMonitoring()
-            }
-            .onChange(of: scenePhase) { _, phase in
-                if phase == .active {
-                    Task {
-                        await camera.start()
-                        dock.startMonitoring()
-                    }
-                } else if phase == .background {
-                    camera.stop()
-                    Task {
-                        await dock.stop()
+            .navigationTitle("Settings")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") {
+                        showSettings = false
                     }
                 }
             }
         }
-    }
-}
-
-struct HoldMotionButton: View {
-    @EnvironmentObject private var dock: DockController
-
-    let symbol: String
-    let pan: Double
-    let tilt: Double
-    let speed: Double
-
-    @State private var pressed = false
-
-    var body: some View {
-        Image(systemName: symbol)
-            .font(.title2)
-            .frame(width: 68, height: 54)
-            .background(
-                .regularMaterial,
-                in: RoundedRectangle(cornerRadius: 12)
-            )
-            .contentShape(Rectangle())
-            .onLongPressGesture(
-                minimumDuration: 0,
-                maximumDistance: 40,
-                pressing: { isPressing in
-                    guard isPressing != pressed else { return }
-                    pressed = isPressing
-
-                    Task {
-                        if isPressing {
-                            await dock.move(
-                                pan: pan * speed,
-                                tilt: tilt * speed
-                            )
-                        } else {
-                            await dock.stop()
-                        }
-                    }
-                },
-                perform: {}
-            )
-            .accessibilityLabel(symbol)
     }
 }
