@@ -2,69 +2,134 @@ import Spatial
 import SwiftUI
 import DockKit
 
-/// Experimental DockKit controller. Requires an actual DockKit-compatible accessory.
-/// This file intentionally does not use private Bluetooth protocols.
 @MainActor
 final class DockController: ObservableObject {
+
     @Published private(set) var status = "Not connected"
     @Published private(set) var isSystemTracking = true
     @Published private(set) var isConnected = false
 
     private var accessory: DockAccessory?
     private var monitoringTask: Task<Void, Never>?
+    private var generation = 0
 
     func startMonitoring() {
-        guard monitoringTask == nil else { return }
-        status = "Looking for a DockKit accessory…"
+        monitoringTask?.cancel()
+        generation += 1
+        let currentGeneration = generation
+
+        accessory = nil
+        isConnected = false
+        status = "Searching for DockKit gimbal..."
+
         monitoringTask = Task { [weak self] in
             do {
-                for await event in try DockAccessoryManager.shared.accessoryStateChanges {
-                    guard let self else { return }
-                    if event.state == .docked, let dock = event.accessory {
+                let manager = DockAccessoryManager.shared
+
+                for await event in try manager.accessoryStateChanges {
+
+                    guard let self,
+                          !Task.isCancelled,
+                          self.generation == currentGeneration
+                    else { return }
+
+                    let state = String(describing: event.state)
+
+                    if event.state == .docked,
+                       let dock = event.accessory {
+
                         self.accessory = dock
                         self.isConnected = true
-                        self.status = "DockKit accessory connected"
-                        do {
-                            try await DockAccessoryManager.shared.setSystemTrackingEnabled(true)
-                            self.isSystemTracking = true
-                        } catch {
-                            self.status = "Connected; tracking error: \(error.localizedDescription)"
-                        }
+                        self.status = "Gimbal connected: \(state)"
+
                     } else {
                         self.accessory = nil
                         self.isConnected = false
-                        self.status = "Waiting for gimbal connection"
+                        self.status = "DockKit state: \(state)"
                     }
                 }
+
+                guard let self,
+                      self.generation == currentGeneration,
+                      !Task.isCancelled
+                else { return }
+
+                self.isConnected = false
+                self.accessory = nil
+                self.status = "Connection monitor ended. Tap reconnect."
+
             } catch {
-                self?.status = "DockKit connection error: \(error.localizedDescription)"
+                guard let self,
+                      self.generation == currentGeneration,
+                      !Task.isCancelled
+                else { return }
+
+                self.isConnected = false
+                self.accessory = nil
+                self.status = "DockKit error: \(error)"
             }
         }
     }
 
     func setSystemTracking(_ enabled: Bool) async {
-        guard isConnected else { status = "Connect the gimbal first"; return }
+        guard isConnected else {
+            status = "Connect the gimbal first"
+            return
+        }
+
         do {
-            try await DockAccessoryManager.shared.setSystemTrackingEnabled(enabled)
+            if enabled {
+                await stop()
+            }
+
+            try await DockAccessoryManager.shared
+                .setSystemTrackingEnabled(enabled)
+
             isSystemTracking = enabled
-            status = enabled ? "Apple system tracking enabled" : "Manual control enabled"
+
+            status = enabled
+                ? "Apple tracking enabled"
+                : "Manual control enabled"
+
         } catch {
-            status = "Tracking change failed: \(error.localizedDescription)"
+            status = "Tracking error: \(error)"
         }
     }
 
-    func move(pan: Double = 0, tilt: Double = 0) async {
-        guard let accessory else { status = "No gimbal connected"; return }
-        guard !isSystemTracking else { status = "Switch to manual before moving"; return }
+    func move(
+        pan: Double = 0,
+        tilt: Double = 0
+    ) async {
+
+        guard let accessory else {
+            status = "No gimbal connected"
+            return
+        }
+
+        guard !isSystemTracking else {
+            status = "Disable Apple tracking first"
+            return
+        }
+
         do {
             var velocity = Vector3D()
-            velocity.x = tilt
-            velocity.y = pan
+            velocity.x = max(-0.35, min(0.35, tilt))
+            velocity.y = max(-0.35, min(0.35, pan))
+
             try await accessory.setAngularVelocity(velocity)
+
         } catch {
-            status = "Gimbal motion failed: \(error.localizedDescription)"
+            status = "Motor error: \(error)"
         }
     }
 
-    func stop() async { await move() }
+    func stop() async {
+        guard let accessory else { return }
+
+        do {
+            try await accessory.setAngularVelocity(Vector3D())
+        } catch {
+            status = "Stop error: \(error)"
+        }
+    }
 }
