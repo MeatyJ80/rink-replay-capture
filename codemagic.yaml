@@ -1,1 +1,42 @@
-
+workflows:
+  ios-prototype:
+    name: Rink Replay Capture iOS
+    max_build_duration: 30
+    environment:
+      xcode: latest
+    scripts:
+      - name: Install XcodeGen
+        script: brew install xcodegen
+      - name: Generate iOS project
+        script: |
+          cat > project.yml <<'EOF'
+          name: RinkReplayCapture
+          options:
+            deploymentTarget:
+              iOS: "18.0"
+          targets:
+            RinkReplayCapture:
+              type: application
+              platform: iOS
+              sources:
+                - RinkReplayCapture
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: com.eizley.rinkreplaycapture
+                  GENERATE_INFOPLIST_FILE: YES
+                  SWIFT_VERSION: "5.0"
+          EOF
+          xcodegen generate
+      - name: Compile iOS prototype
+        script: |
+          xcodebuild \
+            -project RinkReplayCapture.xcodeproj \
+            -scheme RinkReplayCapture \
+            -configuration Debug \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            CODE_SIGNING_ALLOWED=NO \
+            -derivedDataPath build \
+            build
+    artifacts:
+      - build/Build/Products/**/*.app
