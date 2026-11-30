@@ -3,34 +3,56 @@ import AVFoundation
 import UIKit
 
 @MainActor
-final class CameraController: ObservableObject {
+final class CameraController: NSObject, ObservableObject,
+    AVCaptureFileOutputRecordingDelegate {
+
     let session = AVCaptureSession()
+    private let movieOutput = AVCaptureMovieFileOutput()
+    private let queue = DispatchQueue(label: "rink.camera")
 
     @Published var status = "Camera not started"
     @Published var position: AVCaptureDevice.Position = .back
+    @Published var resolution = "4K"
+    @Published var frameRate = 60
+    @Published var audioEnabled = true
+    @Published var isRecording = false
+    @Published var isFinalizing = false
+    @Published var elapsedTime = 0
+    @Published var lastRecording: URL?
+    @Published var actualQuality = "Not configured"
 
-    private let queue = DispatchQueue(label: "rink.camera")
+    private var timer: Timer?
+    private var recordingStart: Date?
 
     func start() async {
-        let allowed = await AVCaptureDevice.requestAccess(for: .video)
+        guard !isRecording, !isFinalizing else { return }
 
-        guard allowed else {
+        guard await AVCaptureDevice.requestAccess(for: .video) else {
             status = "Camera permission denied"
             return
+        }
+
+        if audioEnabled {
+            audioEnabled = await AVCaptureDevice.requestAccess(for: .audio)
         }
 
         configure()
     }
 
     func configure() {
-        let session = self.session
-        let position = self.position
+        guard !isRecording, !isFinalizing else { return }
 
-        status = "Starting camera"
+        let session = self.session
+        let output = self.movieOutput
+        let position = self.position
+        let resolution = self.resolution
+        let fps = self.frameRate
+        let audio = self.audioEnabled
+
+        status = "Configuring camera"
 
         queue.async {
             session.beginConfiguration()
-            session.sessionPreset = .high
 
             for input in session.inputs {
                 session.removeInput(input)
@@ -44,6 +66,7 @@ final class CameraController: ObservableObject {
             let input = try? AVCaptureDeviceInput(device: device),
             session.canAddInput(input) else {
                 session.commitConfiguration()
+
                 Task { @MainActor in
                     self.status = "Camera unavailable"
                 }
@@ -51,29 +74,244 @@ final class CameraController: ObservableObject {
             }
 
             session.addInput(input)
+
+            if audio,
+               let microphone = AVCaptureDevice.default(for: .audio),
+               let audioInput = try? AVCaptureDeviceInput(
+                   device: microphone
+               ),
+               session.canAddInput(audioInput) {
+                session.addInput(audioInput)
+            }
+
+            if !session.outputs.contains(where: { $0 === output }),
+               session.canAddOutput(output) {
+                session.addOutput(output)
+            }
+
+            let targetWidth: Int32 =
+                resolution == "4K" ? 3840 :
+                resolution == "1080p" ? 1920 : 1280
+
+            let targetHeight: Int32 =
+                resolution == "4K" ? 2160 :
+                resolution == "1080p" ? 1080 : 720
+
+            let matchingFormat = device.formats.first { format in
+                let dimensions =
+                    CMVideoFormatDescriptionGetDimensions(
+                        format.formatDescription
+                    )
+
+                return dimensions.width == targetWidth &&
+                    dimensions.height == targetHeight &&
+                    format.videoSupportedFrameRateRanges.contains {
+                        $0.minFrameRate <= Double(fps) &&
+                        $0.maxFrameRate >= Double(fps)
+                    }
+            }
+
+            var quality = "Requested quality unavailable"
+
+            if let format = matchingFormat {
+                do {
+                    if session.canSetSessionPreset(.inputPriority) {
+                        session.sessionPreset = .inputPriority
+                    }
+
+                    try device.lockForConfiguration()
+
+                    device.activeFormat = format
+
+                    let duration = CMTime(
+                        value: 1,
+                        timescale: Int32(fps)
+                    )
+
+                    device.activeVideoMinFrameDuration = duration
+                    device.activeVideoMaxFrameDuration = duration
+
+                    device.unlockForConfiguration()
+
+                    quality = "\(resolution) at \(fps) FPS"
+                } catch {
+                    quality = "Format configuration failed"
+                }
+            }
+
             session.commitConfiguration()
+
+            if let connection = output.connection(with: .video) {
+                if output.availableVideoCodecTypes.contains(.hevc) {
+                    output.setOutputSettings(
+                        [AVVideoCodecKey: AVVideoCodecType.hevc],
+                        for: connection
+                    )
+                    quality += " HEVC"
+                }
+            }
 
             if !session.isRunning {
                 session.startRunning()
             }
 
             Task { @MainActor in
+                self.actualQuality = quality
                 self.status = "Camera active"
             }
         }
     }
 
     func switchCamera() {
+        guard !isRecording, !isFinalizing else { return }
+
         position = position == .back ? .front : .back
         configure()
     }
 
+    func toggleRecording() {
+        if isRecording {
+            stopRecording()
+        } else {
+            startRecording()
+        }
+    }
+
+    func startRecording() {
+        guard !isRecording,
+              !isFinalizing,
+              status == "Camera active" else { return }
+
+        let documents = FileManager.default.urls(
+            for: .documentDirectory,
+            in: .userDomainMask
+        )[0]
+
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd_HH-mm-ss"
+
+        let filename =
+            "Hockey_\(formatter.string(from: Date()))_\(UUID().uuidString.prefix(6)).mov"
+
+        let url = documents.appendingPathComponent(filename)
+
+        isRecording = true
+        elapsedTime = 0
+        status = "Starting recording"
+
+        let output = self.movieOutput
+
+        queue.async {
+            guard let connection = output.connection(with: .video),
+                  connection.isActive else {
+                Task { @MainActor in
+                    self.isRecording = false
+                    self.status = "Video output unavailable"
+                }
+                return
+            }
+
+            output.startRecording(
+                to: url,
+                recordingDelegate: self
+            )
+        }
+    }
+
+    func stopRecording() {
+        guard isRecording, !isFinalizing else { return }
+
+        isFinalizing = true
+        status = "Saving recording"
+
+        let output = self.movieOutput
+
+        queue.async {
+            if output.isRecording {
+                output.stopRecording()
+            }
+        }
+    }
+
+    nonisolated func fileOutput(
+        _ output: AVCaptureFileOutput,
+        didStartRecordingTo fileURL: URL,
+        from connections: [AVCaptureConnection]
+    ) {
+        Task { @MainActor in
+            self.status = "Recording"
+            self.recordingStart = Date()
+
+            self.timer?.invalidate()
+
+            self.timer = Timer.scheduledTimer(
+                withTimeInterval: 1,
+                repeats: true
+            ) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self,
+                          let start = self.recordingStart else { return }
+
+                    self.elapsedTime =
+                        Int(Date().timeIntervalSince(start))
+                }
+            }
+
+            if self.isFinalizing {
+                let movieOutput = self.movieOutput
+
+                self.queue.async {
+                    if movieOutput.isRecording {
+                        movieOutput.stopRecording()
+                    }
+                }
+            }
+        }
+    }
+
+    nonisolated func fileOutput(
+        _ output: AVCaptureFileOutput,
+        didFinishRecordingTo outputFileURL: URL,
+        from connections: [AVCaptureConnection],
+        error: Error?
+    ) {
+        let successful =
+            error == nil ||
+            ((error as NSError?)?.userInfo[
+                AVErrorRecordingSuccessfullyFinishedKey
+            ] as? Bool == true)
+
+        Task { @MainActor in
+            self.timer?.invalidate()
+            self.timer = nil
+            self.recordingStart = nil
+            self.isRecording = false
+            self.isFinalizing = false
+
+            if successful {
+                self.lastRecording = outputFileURL
+                self.status = "Camera active"
+            } else {
+                self.status =
+                    "Recording error: \(error?.localizedDescription ?? "Unknown")"
+            }
+        }
+    }
+
     func stop() {
+        if isRecording {
+            stopRecording()
+        }
+
         let session = self.session
+
         queue.async {
             session.stopRunning()
         }
-        status = "Camera stopped"
+
+        if !isRecording {
+            status = "Camera stopped"
+        }
     }
 }
 
@@ -93,7 +331,7 @@ struct CameraPreview: UIViewRepresentable {
     func makeUIView(context: Context) -> CameraPreviewView {
         let view = CameraPreviewView()
         view.previewLayer.session = session
-        view.previewLayer.videoGravity = .resizeAspectFill
+        view.previewLayer.videoGravity = .resizeAspectFit
         return view
     }
 
