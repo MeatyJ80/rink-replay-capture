@@ -19,7 +19,8 @@ final class CameraController: NSObject, ObservableObject,
     @Published var isFinalizing = false
     @Published var elapsedTime = 0
     @Published var lastRecording: URL?
-        @Published var zoomFactor: CGFloat = 1.0
+    @Published var actualQuality = "Not configured"
+    @Published var zoomFactor: CGFloat = 1.0
     @Published var minimumZoom: CGFloat = 1.0
     @Published var maximumZoom: CGFloat = 10.0
 
