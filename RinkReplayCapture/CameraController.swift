@@ -19,7 +19,46 @@ final class CameraController: NSObject, ObservableObject,
     @Published var isFinalizing = false
     @Published var elapsedTime = 0
     @Published var lastRecording: URL?
-    @Published var actualQuality = "Not configured"
+        @Published var zoomFactor: CGFloat = 1.0
+    @Published var minimumZoom: CGFloat = 1.0
+    @Published var maximumZoom: CGFloat = 10.0
+
+    func setZoom(_ requested: CGFloat) {
+        let session = self.session
+
+        queue.async {
+            guard let device = session.inputs
+                .compactMap({ $0 as? AVCaptureDeviceInput })
+                .first(where: {
+                    $0.device.hasMediaType(.video)
+                })?.device else { return }
+
+            let minimum = device.minAvailableVideoZoomFactor
+            let maximum = min(
+                device.maxAvailableVideoZoomFactor,
+                10.0
+            )
+
+            let target = max(minimum, min(maximum, requested))
+
+            do {
+                try device.lockForConfiguration()
+                device.cancelVideoZoomRamp()
+                device.videoZoomFactor = target
+                device.unlockForConfiguration()
+
+                Task { @MainActor in
+                    self.minimumZoom = minimum
+                    self.maximumZoom = maximum
+                    self.zoomFactor = target
+                }
+            } catch {
+                Task { @MainActor in
+                    self.status = "Zoom error: \(error.localizedDescription)"
+                }
+            }
+        }
+    }
 
     private var timer: Timer?
     private var recordingStart: Date?
