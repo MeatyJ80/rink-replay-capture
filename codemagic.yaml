@@ -9,6 +9,11 @@ workflows:
         script: brew install xcodegen
       - name: Generate iOS project
         script: |
+          icons=RinkReplayCapture/Brand.xcassets/AppIcon.appiconset
+          mkdir -p "$icons"
+          sips -z 1024 1024 RinkReplayIcon.png --out "$icons/Icon.png"
+          echo '{"info":{"author":"xcode","version":1}}' > "$icons/../Contents.json"
+          echo '{"images":[{"filename":"Icon.png","idiom":"universal","platform":"ios","size":"1024x1024"}],"info":{"author":"xcode","version":1}}' > "$icons/Contents.json"
           cat > project.yml <<'EOF'
           name: RinkReplayCapture
           options:
@@ -24,6 +29,11 @@ workflows:
                 base:
                   PRODUCT_BUNDLE_IDENTIFIER: com.eizley.rinkreplaycapture
                   GENERATE_INFOPLIST_FILE: YES
+                  ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+                  INFOPLIST_KEY_CFBundleDisplayName: "Rink Replay Hockey"
+                  INFOPLIST_KEY_UILaunchScreen_Generation: YES
+                  INFOPLIST_KEY_UISupportedInterfaceOrientations: "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+                  INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
                   SWIFT_VERSION: "5.0"
                   INFOPLIST_KEY_NSCameraUsageDescription: "Record hockey games and control the gimbal."
                   INFOPLIST_KEY_NSMicrophoneUsageDescription: "Record hockey game audio."
@@ -67,6 +77,11 @@ workflows:
         script: brew install xcodegen
       - name: Generate iOS project
         script: |
+          icons=RinkReplayCapture/Brand.xcassets/AppIcon.appiconset
+          mkdir -p "$icons"
+          sips -z 1024 1024 RinkReplayIcon.png --out "$icons/Icon.png"
+          echo '{"info":{"author":"xcode","version":1}}' > "$icons/../Contents.json"
+          echo '{"images":[{"filename":"Icon.png","idiom":"universal","platform":"ios","size":"1024x1024"}],"info":{"author":"xcode","version":1}}' > "$icons/Contents.json"
           cat > project.yml <<'EOF'
           name: RinkReplayCapture
           options:
@@ -82,6 +97,11 @@ workflows:
                 base:
                   PRODUCT_BUNDLE_IDENTIFIER: com.eizley.rinkreplaycapture.BT87TVJ4R5
                   GENERATE_INFOPLIST_FILE: YES
+                  ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+                  INFOPLIST_KEY_CFBundleDisplayName: "Rink Replay Hockey"
+                  INFOPLIST_KEY_UILaunchScreen_Generation: YES
+                  INFOPLIST_KEY_UISupportedInterfaceOrientations: "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+                  INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
                   SWIFT_VERSION: "5.0"
                   INFOPLIST_KEY_NSCameraUsageDescription: "Record hockey games and control the gimbal."
                   INFOPLIST_KEY_NSMicrophoneUsageDescription: "Record hockey game audio."
