@@ -118,6 +118,18 @@ final class CameraController: NSObject, ObservableObject,
     private var timer: Timer?
     private var recordingStart: Date?
 
+    @Published private(set) var alertProtection = false
+
+    func protectAudio() {
+        let audio = AVAudioSession.sharedInstance()
+        do {
+            try audio.setPrefersNoInterruptionsFromSystemAlerts(true)
+            alertProtection = audio.prefersNoInterruptionsFromSystemAlerts
+        } catch {
+            alertProtection = false
+        }
+    }
+
     func start() async {
         guard !isRecording, !isFinalizing else { return }
 
@@ -130,6 +142,7 @@ final class CameraController: NSObject, ObservableObject,
             audioEnabled = await AVCaptureDevice.requestAccess(for: .audio)
         }
 
+        protectAudio()
         configure()
     }
 
@@ -267,6 +280,7 @@ final class CameraController: NSObject, ObservableObject,
             }
 
             Task { @MainActor in
+                self.protectAudio()
                 self.configuring = false
                 self.position = device.position
                 self.lensName = device.position == .back ? "Rear" : "Front"
@@ -315,6 +329,7 @@ final class CameraController: NSObject, ObservableObject,
 
         // Keep a single orientation for each movie, even when the preview rotates.
         let direction = videoDirection
+        protectAudio()
         isRecording = true
         elapsedTime = 0
         status = "Starting recording"
@@ -522,6 +537,7 @@ extension CameraController {
                 cont.resume(returning: true)
             }
         }
+        protectAudio()
         applyDirection()
         return ok
     }
@@ -555,9 +571,9 @@ final class HockeyFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, 
     private var lastSound = Date.distantPast
     private var lastPicture = Date.distantPast
 
-    func healthy() async -> Bool {
+    func health() async -> (video: Bool, audio: Bool) {
         await withCheckedContinuation { c in
-            work.async { c.resume(returning: Date().timeIntervalSince(self.lastSound) < 4 && Date().timeIntervalSince(self.lastPicture) < 4) }
+            work.async { c.resume(returning: (Date().timeIntervalSince(self.lastPicture) < 4, Date().timeIntervalSince(self.lastSound) < 4)) }
         }
     }
 
@@ -821,12 +837,12 @@ final class LiveGame: ObservableObject {
                 try await Task.sleep(nanoseconds: 2_000_000_000)
                 guard await connection.connected, await stream.readyState == .publishing else { break }
                 let frames = await stream.currentFPS
-                let healthy = await feed.healthy()
+                let media = await feed.health()
                 guard token == generation else { break }
-                if healthy && frames > 0 {
+                if media.video && frames > 0 {
                     goodChecks += 1
                     stalled = 0
-                    state[service] = "LIVE"
+                    state[service] = media.audio ? "LIVE" : "Video • No mic"
                 } else {
                     stalled += 1
                     if stalled >= 5 { break }

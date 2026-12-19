@@ -132,6 +132,12 @@ struct ContentView: View {
             set: { if !$0 { camera.lensError = nil } })) {
             Button("OK", role: .cancel) { camera.lensError = nil }
         } message: { Text(camera.lensError ?? "") }
+        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { note in
+            guard let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  raw == AVAudioSession.InterruptionType.ended.rawValue,
+                  scenePhase == .active else { return }
+            camera.protectAudio()
+        }
         .onReceive(board.objectWillChange) { _ in
             if live.active { Task { @MainActor in live.draw(board) } }
         }
@@ -178,6 +184,7 @@ struct ContentView: View {
                 UIApplication.shared.isIdleTimerDisabled = true
 
                 Task {
+                    camera.protectAudio()
                     if !live.active && !camera.isRecording && !dock.follows && camera.status != "Camera active" {
                         await camera.start()
                     }
@@ -458,6 +465,13 @@ struct ContentView: View {
             Form {
                 Section("Live") {
                     NavigationLink("Live broadcast") { StreamingSettings(live: live, camera: camera, board: board) }
+                }
+
+                Section("Game interruptions") {
+                    Label(camera.alertProtection ? "Alert protection requested" : "Alert protection unavailable",
+                          systemImage: camera.alertProtection ? "bell.slash" : "exclamationmark.triangle")
+                    Text("Use Banner for incoming calls and turn on a Focus to silence alerts. Answering calls or leaving the app can interrupt the game.")
+                        .font(.footnote)
                 }
 
                 Section("Recording") {
