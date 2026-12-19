@@ -23,6 +23,10 @@ final class DockController: ObservableObject {
     @Published var sensitivity = 1.0
     @Published var reversePan = false
     @Published var reverseTilt = false
+    @Published private(set) var confidence = "Low"
+    @Published var widenOnLoss = false
+    private var lostSince: Double?
+    private var lastWiden = 0.0
     @Published var armNext = false
     private var monitor: Task<Void, Never>?
     private var candidate: CGPoint?
@@ -63,6 +67,8 @@ final class DockController: ObservableObject {
 
     private func clearFollow() {
         monitor?.cancel()
+        confidence = "Low"
+        lostSince = nil
         candidate = nil
         command = 0
         armNext = false
@@ -117,6 +123,15 @@ final class DockController: ObservableObject {
                 }
                 guard let point, count >= 2, point.x.isFinite,
                       let last = self.candidate, abs(last.x - point.x) < 0.15 else {
+                    let now = ProcessInfo.processInfo.systemUptime
+                    if self.lostSince == nil { self.lostSince = now }
+                    if self.widenOnLoss, let camera, camera.zoomFactor > 1.05,
+                       !camera.scout.ice.areaRequired, now - (self.lostSince ?? now) > 1.5,
+                       now - self.lastWiden > 0.5 {
+                        self.lastWiden = now
+                        camera.setZoom(max(1, camera.zoomFactor * 0.92))
+                    }
+                    self.confidence = "Low"
                     self.candidate = point
                     self.filtered = nil
                     self.status = "Holding • looking for play"
@@ -125,13 +140,15 @@ final class DockController: ObservableObject {
                     return
                 }
                 self.candidate = point
+                self.lostSince = nil
+                self.confidence = detail.hasPrefix("High") ? "High" : "Medium"
                 let old = self.filtered ?? point
                 let p = CGPoint(x: old.x * 0.7 + point.x * 0.3, y: point.y)
                 self.filtered = p
                 let error = Double(p.x) - 0.5
                 let sign = error < 0 ? -1.0 : 1.0
                 let room = error < 0 ? w.angle - w.left : w.right - w.angle
-                let speed = min(0.12, max(0, abs(error) - 0.10) * self.sensitivity * 0.65)
+                let speed = min(self.confidence == "High" ? 0.12 : 0.065, max(0, abs(error) - 0.10) * self.sensitivity * 0.65)
                 let limited = min(speed, max(0, room - 0.02) * 0.65)
                 if limited < 0.018 || self.command * sign < 0 || error * (Double(point.x) - 0.5) <= 0 {
                     self.command = 0

@@ -108,7 +108,9 @@ struct ContentView: View {
                     }.allowsHitTesting(false)
                 }
                 if mapping {
-                    RinkGuide(ice: camera.scout.ice, dock: dock, mapping: $mapping, count: $markCount, wide: landscape, window: window)
+                    RinkGuide(ice: camera.scout.ice, suggest: suggestIce, dock: dock, mapping: $mapping, count: $markCount, wide: landscape, window: window)
+                        .overlay(alignment:.top) { if !remoteNotice.isEmpty { Text(remoteNotice).font(.caption).padding(4).background(.black).foregroundStyle(.yellow).allowsHitTesting(false) } }
+                        .onDisappear { scanToken = UUID(); remoteNotice = "" }
                 } else {
                 VStack(spacing: 8) {
                     if board.showScoreboard {
@@ -117,6 +119,15 @@ struct ContentView: View {
 
                     if showControls || cameraBusy {
                         statusBar
+                        if dock.follows {
+                            Text("Confidence • " + dock.confidence).font(.caption.bold())
+                                .foregroundStyle(dock.confidence == "High" ? Color.green : dock.confidence == "Medium" ? Color.yellow : Color.orange)
+                                .padding(4).background(.black.opacity(0.75),in:Capsule())
+                        }
+                        if !reviewMessage.isEmpty {
+                            Button(reviewMessage) { reviewMessage = "" }.font(.caption.bold()).foregroundStyle(.white)
+                                .padding(5).background(.black.opacity(0.85),in:Capsule())
+                        }
                         if thermal.rawValue >= 2 { Text(heat).bold().padding(6).background(.red, in: Capsule()).foregroundStyle(.white) }
                     }
 
@@ -146,10 +157,9 @@ struct ContentView: View {
         .onChange(of: bench.paired) { _, on in
             UIDevice.current.isBatteryMonitoringEnabled = on
             if on {
-                camera.scout.relay.set { [weak bench] data in bench?.image(data) }
-                Task {
-                    if !(await camera.prepareScout()) { remoteNotice = "Preview unavailable. Pair before recording." }
-                }
+                showSettings = false
+                beginPreview()
+                reportGame()
             } else {
                 camera.scout.relay.set(nil)
                 remoteNotice = ""
@@ -254,6 +264,52 @@ struct ContentView: View {
         default: return "Unknown"
         }
     }
+    @State private var reviewMessage = ""
+    @State private var scanToken = UUID()
+    private func suggestIce() {
+        guard mapping, markCount == 0, camera.isWide, !cameraBusy else { return }
+        let token = UUID()
+        scanToken = token
+        remoteNotice = "Hold steady • finding ice"
+        Task { @MainActor in
+            guard await camera.prepareScout(), scanToken == token, mapping else {
+                remoteNotice = "Camera unavailable. Tap the four corners."
+                return
+            }
+            camera.scout.suggest { points in
+                guard mapping, scanToken == token, markCount == 0, camera.isWide else { return }
+                scanToken = UUID()
+                if camera.scout.ice.applySuggestion(points) {
+                    markCount = 4
+                    remoteNotice = "Check the four suggested corners. Undo to correct."
+                } else { remoteNotice = "Ice unclear. Tap corners manually." }
+            }
+            try? await Task.sleep(for:.seconds(2))
+            if token == scanToken && mapping {
+                scanToken = UUID()
+                remoteNotice = "No frame. Tap corners manually."
+            }
+        }
+    }
+    private func flagPlay() {
+        reviewMessage = "Saving review…"
+        camera.scout.history.save { message in
+            reviewMessage = message
+            remoteNotice = message
+            reportGame()
+        }
+    }
+    private func beginPreview() {
+        camera.scout.relay.set { [weak bench] data in bench?.image(data) }
+        Task { @MainActor in
+            for _ in 0..<3 {
+                guard bench.paired else { return }
+                if await camera.prepareScout() { return }
+                try? await Task.sleep(for: .milliseconds(600))
+            }
+            if bench.paired { remoteNotice = "Camera video unavailable. Pair before recording or try 1080p." }
+        }
+    }
     private func reportGame() {
         guard bench.paired else { return }
         var r = GameReport()
@@ -274,7 +330,7 @@ struct ContentView: View {
         r.busy = cameraBusy
         r.landscape = camera.isWide
         r.start = remoteTitle
-        r.message = live.issue ?? remoteNotice
+        r.message = showSettings || showAIInfo || showScoreSettings || showLiveInfo ? "Close the open panel on the iPhone." : (live.issue ?? remoteNotice)
         r.heat = heat
         r.stream = live.active ? live.summary : camera.isRecording ? "REC " + recordingTime : camera.status
         let battery = UIDevice.current.batteryLevel
@@ -289,6 +345,9 @@ struct ContentView: View {
         guard bench.paired, scenePhase == .active else { return }
         remoteNotice = ""
         defer { reportGame() }
+        if value == "flag" { flagPlay(); return }
+        if value == "preview" { beginPreview(); return }
+        if value == "halt" { Task { await dock.halt() }; return }
         if value == "stop" {
             if live.active { live.stop() }
             else if camera.isRecording { camera.stopRecording() }
@@ -307,6 +366,7 @@ struct ContentView: View {
         }
         let ice = camera.scout.ice
         if mapping {
+            if value == "suggest" { suggestIce(); return }
             if value == "cancel" { ice.cancelSetup(); mapping = false }
             if value == "area" && ice.count == 4 {
                 if ice.saveArea() { mapping = false; remoteNotice = "Recording area on" }
@@ -501,6 +561,10 @@ struct ContentView: View {
                     .background(.black.opacity(0.75), in: Capsule())
             }
             if dock.follows {
+                Button { flagPlay() } label: {
+                    Label("Bad Tracking",systemImage:"flag.fill").font(.caption.bold())
+                        .foregroundStyle(.black).padding(10).background(.yellow,in:Capsule())
+                }
                 Button { Task { await dock.halt() } } label: {
                     Label("Stop tracking", systemImage: "stop.fill").labelStyle(.iconOnly)
                         .foregroundStyle(.white).padding(14).background(.red, in: Circle())
@@ -693,6 +757,10 @@ struct ContentView: View {
                     }
                 }
 
+                Section("Tracking review") {
+                    NavigationLink("Review saved plays") { PlayReview() }
+                    Text("During Follow, Bad Tracking saves up to 10 seconds of sampled images and target data locally. No audio or automatic uploads. Swipe left on a review to delete it.")
+                }
                 Section("Recordings") {
                     if let recording = camera.lastRecording {
                         ShareLink(item: recording) {
@@ -1024,6 +1092,8 @@ private struct GimbalPanel: View {
                     Slider(value: $dock.sensitivity, in: 0.4...1.8, step: 0.1) { Text("Sensitivity") }
                     Text("Sensitivity \(Int((dock.sensitivity * 100).rounded()))%")
                     Text("Automatic follow pans horizontally between the marked ends. Manual arrows and Apple tracking bypass these limits.")
+                    Toggle("Widen after losing play",isOn:$dock.widenOnLoss)
+                    Text("Gradually zooms out to 1× after losing the group. Disabled with a recording area.").font(.caption)
                     Toggle("Reverse pan", isOn: $dock.reversePan)
                     Toggle("Reverse tilt", isOn: $dock.reverseTilt)
                 }
@@ -1100,6 +1170,7 @@ struct AreaShade: View {
 
 private struct RinkGuide: View {
     let ice: IceMap
+    let suggest: () -> Void
     @ObservedObject var dock: DockController
     @Binding var mapping: Bool
     @Binding var count: Int
@@ -1185,9 +1256,13 @@ private struct RinkGuide: View {
                     else { hint = "Check corners and undo" }
                 }.buttonStyle(.borderedProminent).tint(.teal)
             }
+            if count == 0 {
+                Button("Find ice", action:suggest).buttonStyle(.borderedProminent)
+            } else {
             Button { ice.undo(); count = ice.count; hint = nil } label: {
                 Label("Undo", systemImage: "arrow.uturn.backward").frame(minHeight: 44)
             }.disabled(count == 0)
+            }
         }.frame(width: 114)
     }
     var body: some View {
@@ -1213,5 +1288,91 @@ private struct RinkGuide: View {
             Image(systemName: "arrow." + name).frame(width: 48, height: 44)
                 .background(Color.white.opacity(0.18), in: RoundedRectangle(cornerRadius: 10))
         }.accessibilityLabel("Aim " + name)
+    }
+}
+
+private struct PlayReview: View {
+    @State private var files: [URL] = []
+    @State private var frames: [PlaySample] = []
+    @State private var index = 0.0
+    @State private var playing = false
+    @State private var error = ""
+    @State private var chosen: URL?
+    @State private var started = Date()
+    var body: some View {
+        List {
+            if !frames.isEmpty {
+                Section("Target replay") {
+                    let frame = frames[min(Int(index),frames.count-1)]
+                    let result = frame.input.estimate()
+                    if let image = UIImage(data:frame.jpeg) {
+                        Image(uiImage:image).resizable().aspectRatio(16/9,contentMode:.fit)
+                            .overlay {
+                                GeometryReader { geo in
+                                    if let p = frame.recorded {
+                                        Circle().stroke(.yellow,lineWidth:2).frame(width:24,height:24)
+                                            .position(x:p.x*geo.size.width,y:(1-p.y)*geo.size.height)
+                                    }
+                                    if let p = result.point {
+                                        Image(systemName:"scope").foregroundStyle(.mint)
+                                            .position(x:p.x*geo.size.width,y:(1-p.y)*geo.size.height)
+                                    }
+                                }
+                            }
+                    }
+                    Text("Yellow circle • original target   Green • recalculated").font(.caption)
+                    Text("\(frame.input.players) moving • \(result.level) confidence")
+                    if frames.count > 1 {
+                        Slider(value:$index,in:0...Double(frames.count-1),step:1,onEditingChanged: { editing in
+                            if editing { playing = false }
+                        })
+                        Button(playing ? "Pause" : "Replay from start") {
+                            if !playing { index = 0; started = Date() }
+                            playing.toggle()
+                        }
+                    }
+                    if let chosen { ShareLink(item:chosen) { Text("Share frames and tracking data") } }
+                }
+            }
+            Section("Saved on this iPhone") {
+                if !error.isEmpty { Text(error).foregroundStyle(.orange) }
+                if files.isEmpty { Text("During Follow, tap Bad Tracking to save up to ten seconds of sampled frames. No audio.") }
+                ForEach(files,id:\.self) { url in
+                    Button {
+                        playing = false
+                        chosen = url
+                        frames = []
+                        index = 0
+                        error = ""
+                        Task {
+                            let saved = await Task.detached(priority:.utility) {
+                                try? JSONDecoder().decode([PlaySample].self,from:Data(contentsOf:url))
+                            }.value
+                            guard chosen == url else { return }
+                            frames = saved ?? []
+                            if frames.isEmpty { error = "Could not read review" }
+                        }
+                    } label: {
+                        Text((try? url.resourceValues(forKeys:[.creationDateKey]).creationDate?.formatted()) ?? url.lastPathComponent)
+                    }.swipeActions {
+                        Button("Delete",role:.destructive) {
+                            do {
+                                try FileManager.default.removeItem(at:url)
+                                if chosen == url { chosen = nil; playing = false; frames = [] }
+                                files = PlayHistory.files()
+                            } catch { self.error = "Could not delete review" }
+                        }
+                    }
+                }
+            }
+        }
+        .onAppear { files = PlayHistory.files() }
+        .onReceive(Timer.publish(every:0.08,on:.main,in:.common).autoconnect()) { now in
+            guard playing, let first = frames.first else { return }
+            let time = first.input.time + now.timeIntervalSince(started)
+            index = Double(frames.lastIndex(where: { $0.input.time <= time }) ?? 0)
+            if Int(index) >= frames.count-1 { playing = false }
+        }
+        .navigationTitle("Tracking review")
     }
 }

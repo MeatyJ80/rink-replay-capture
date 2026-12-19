@@ -1005,6 +1005,7 @@ final class LiveGame: ObservableObject {
 }
 
 import Vision
+import CoreML
 
 final class PlayerScout: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
     private let lock = NSLock()
@@ -1013,9 +1014,61 @@ final class PlayerScout: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
     private var direction = AVCaptureVideoOrientation.portrait
     private var busy = false
     private var last = 0.0
+    let history = PlayHistory()
     let relay = PreviewRelay()
     let ice = IceMap()
     private let cue = PuckCue()
+    // Optional Vision object detector. Only explicit skater labels can drive Follow.
+    private lazy var hockeyRequest: VNCoreMLRequest? = {
+        guard let file = Bundle.main.url(forResource:"HockeyDetector",withExtension:"mlmodelc"),
+              let model = try? MLModel(contentsOf:file),
+              let vision = try? VNCoreMLModel(for:model) else { return nil }
+        let request = VNCoreMLRequest(model:vision)
+        request.imageCropAndScaleOption = .scaleFit
+        return request
+    }()
+    private var suggestion: (@MainActor @Sendable ([CGPoint]) -> Void)?
+    func suggest(_ completion: @escaping @MainActor @Sendable ([CGPoint]) -> Void) {
+        lock.withLock { suggestion = completion }
+    }
+    // Conservative draft for a wide, stationary camera. Never moves the dock.
+    private func outline(_ pixel: CVPixelBuffer, flip: Bool) -> [CGPoint] {
+        let format = CVPixelBufferGetPixelFormatType(pixel)
+        let planar = CVPixelBufferGetPlaneCount(pixel) == 2
+        guard planar || format == kCVPixelFormatType_32BGRA,
+              CVPixelBufferLockBaseAddress(pixel,.readOnly) == kCVReturnSuccess else { return [] }
+        defer { CVPixelBufferUnlockBaseAddress(pixel,.readOnly) }
+        guard let addr = planar ? CVPixelBufferGetBaseAddressOfPlane(pixel,0) : CVPixelBufferGetBaseAddress(pixel) else { return [] }
+        let bytes = addr.assumingMemoryBound(to:UInt8.self)
+        let stride = planar ? CVPixelBufferGetBytesPerRowOfPlane(pixel,0) : CVPixelBufferGetBytesPerRow(pixel)
+        let w = CVPixelBufferGetWidth(pixel), h = CVPixelBufferGetHeight(pixel)
+        var rows: [(y:Int,lo:Int,hi:Int)] = []
+        for y in 0..<72 {
+            var xs: [Int] = []
+            let row = (flip ? 71-y : y)*h/72*stride
+            for x in 0..<128 {
+                let col = (flip ? 127-x : x)*w/128
+                let luma = planar ? bytes[row+col] : bytes[row+col*4+1]
+                if luma > 165 { xs.append(x) }
+            }
+            if xs.count > 52, xs[2] < 52, xs[xs.count-3] > 76 {
+                rows.append((y,xs[2],xs[xs.count-3]))
+            }
+        }
+        var run = [(y:Int,lo:Int,hi:Int)](), best = run
+        for r in rows {
+            if let last = run.last, r.y-last.y > 2 { run = [] }
+            run.append(r)
+            if run.count > best.count { best = run }
+        }
+        guard best.count >= 14, best.count < 65, best[0].y > 1,
+              best[0].y < 49, best[best.count-1].y > 30 else { return [] }
+        let far = best.prefix(5), near = best.suffix(5)
+        func pin(_ x:Int,_ y:Int) -> CGPoint { CGPoint(x:Double(x)/128,y:1-Double(y)/72) }
+        let top = best[0].y, bottom = best[best.count-1].y
+        return [pin(far.map{$0.lo}.sorted()[2],top),pin(far.map{$0.hi}.sorted()[2],top),
+                pin(near.map{$0.hi}.sorted()[2],bottom),pin(near.map{$0.lo}.sorted()[2],bottom)]
+    }
     // Accessed only on the serial Vision worker. World rays remove camera pan.
     private var previousFeet: [Ray] = []
     private var previousTime = 0.0
@@ -1027,6 +1080,7 @@ final class PlayerScout: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
     private var target: Handler?
     var enabled: Bool { relay.enabled || lock.withLock { target != nil } }
     func listen(_ action: Handler?) {
+        if action != nil { history.clear() }
         lock.withLock {
             worker.async { [self] in
                 previousFeet = []
@@ -1053,6 +1107,16 @@ final class PlayerScout: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
         relay.push(sample, direction: lock.withLock { direction }, rotated: rotated)
         let now = ProcessInfo.processInfo.systemUptime
         lock.lock()
+        if let completion = suggestion, let pixel = sample.imageBuffer {
+            suggestion = nil
+            let flip = !rotated && direction == .landscapeLeft
+            lock.unlock()
+            worker.async { [self] in
+                let result = outline(pixel,flip:flip)
+                Task { @MainActor in completion(result) }
+            }
+            return
+        }
         guard let action = target, !busy, now - last >= 0.15,
               let pixel = CMSampleBufferGetImageBuffer(sample) else { lock.unlock(); return }
         busy = true
@@ -1063,6 +1127,7 @@ final class PlayerScout: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
         let rink = ice.view()
         let calibrated = ice.count == 7
         let zone = ice.trackingPlanes()
+        let area = zone == nil ? nil : ice.visibleArea()
         worker.async { [self] in
             defer { lock.withLock { busy = false } }
             if !calibrated || rink == nil { Task { @MainActor in action(nil, -3, "") }; return }
@@ -1073,7 +1138,28 @@ final class PlayerScout: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
             let request = VNDetectHumanRectanglesRequest()
             request.upperBodyOnly = false
             let handler = VNImageRequestHandler(cvPixelBuffer: pixel, orientation: rotated || pose == .landscapeRight ? .up : .down, options: [:])
-            do { try handler.perform([request]) }
+            var detections: [VNDetectedObjectObservation] = []
+            var detectedPuck: CGPoint?
+            do {
+                if let hockey = hockeyRequest {
+                    try handler.perform([hockey])
+                    guard let objects = hockey.results as? [VNRecognizedObjectObservation] else {
+                        Task { @MainActor in action(nil,-2,"") }; return
+                    }
+                    for object in objects {
+                        guard let label = object.labels.first, label.confidence >= 0.65 else { continue }
+                        switch label.identifier.lowercased() {
+                        case "skater","player": detections.append(object)
+                        case "puck" where label.confidence > 0.80:
+                            detectedPuck = CGPoint(x: object.boundingBox.midX, y: object.boundingBox.midY)
+                        default: continue
+                        }
+                    }
+                } else {
+                    try handler.perform([request])
+                    detections = (request.results ?? []).map { $0 as VNDetectedObjectObservation }
+                }
+            }
             catch { Task { @MainActor in action(nil, -2, "") }; return }
             guard ProcessInfo.processInfo.systemUptime - now < 0.55 else { return }
             guard let surface = rink, surface.marks.count == 7 else {
@@ -1081,7 +1167,7 @@ final class PlayerScout: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
                 return
             }
             var feet: [CGPoint] = []
-            for detection in request.results ?? [] {
+            for detection in detections {
                 let rect = detection.boundingBox
                 guard detection.confidence >= 0.55, rect.height > 0.045, rect.height < 0.68,
                       rect.minY > 0.015, rect.maxY < 0.995 else { continue }
@@ -1106,6 +1192,9 @@ final class PlayerScout: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
                       let distance = old.map({ simd_distance($0, rays[i]) }).min() else { return false }
                 return distance > max(0.008, 0.038 * dt) && distance < min(0.15, dt * 0.85)
             }
+            var drift = 0.0
+            var agreement = 0.0
+            var continuous = false
             var bestCount = 0
             var bestPoint: CGPoint?
             var bestScore = -Double.infinity
@@ -1118,13 +1207,30 @@ final class PlayerScout: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
                 let aim = CGPoint(x: group.reduce(CGFloat.zero) { $0 + feet[$1].x } / n,
                                   y: group.reduce(CGFloat.zero) { $0 + feet[$1].y } / n)
                 guard surface.playable(aim) else { continue }
-                var score = Double(min(group.count, 3)) - abs(Double(aim.x) - 0.5)
+                // Estimate horizontal flow after subtracting camera rotation.
+                var flow: [Double] = []
+                var used = Set<Int>()
+                for j in group {
+                    guard let k = old.indices.min(by: { simd_distance(old[$0],rays[j]) < simd_distance(old[$1],rays[j]) }),
+                          used.insert(k).inserted else { continue }
+                    let depth = simd_dot(old[k],surface.forward)
+                    guard depth > 0.2, surface.focal > 0 else { continue }
+                    let x = 0.5 + simd_dot(old[k],surface.right)/(2*surface.focal*depth)
+                    flow.append((Double(feet[j].x)-x)/dt)
+                }
+                guard flow.count >= 2 else { continue }
+                let mean = flow.reduce(0,+)/Double(flow.count)
+                let aligned = Double(flow.filter { $0 * mean > 0 }.count)/Double(flow.count)
+                var score = Double(min(group.count, 3)) + 0.65*aligned - abs(Double(aim.x) - 0.5)
                 if let prior = lastPlay, now - playTime < 0.8 {
                     let gap = simd_distance(prior, surface.ray(aim))
                     guard gap < 0.24 else { continue }
                     score -= 6 * gap
                 }
                 if score > bestScore {
+                    continuous = lastPlay != nil && now - playTime < 0.45
+                    drift = mean
+                    agreement = aligned
                     bestScore = score
                     bestCount = group.count
                     bestPoint = aim
@@ -1136,17 +1242,46 @@ final class PlayerScout: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
             }
             var detail = ""
             if bestCount < 2 { bestPoint = nil }
+            var puckPoint: CGPoint?
             if let group = bestPoint {
                 if let rink { detail = rink.zone(group) }
-                if usePuck, let puck = cue.detect(pixel, flip: !rotated && pose == .landscapeLeft, ice: rink, group: group) {
-                    bestPoint = CGPoint(x: group.x * 0.68 + puck.x * 0.32, y: group.y * 0.85 + puck.y * 0.15)
+                if usePuck, let p = detectedPuck, abs(p.x-group.x) < 0.25, abs(p.y-group.y) < 0.22 {
+                    puckPoint = p
+                    detail = "Puck • " + detail
+                } else if usePuck, let puck = cue.detect(pixel, flip: !rotated && pose == .landscapeLeft, ice: rink, group: group) {
+                    puckPoint = puck
                     detail = "Puck assist " + detail
                 }
             } else { cue.reset() }
-            if let point = bestPoint {
-                let framed = surface.framed(point)
-                bestPoint = surface.playable(framed) ? framed : nil
+            func valid(_ p: CGPoint) -> Bool {
+                guard surface.playable(p) else { return false }
+                if let zone {
+                    let r = surface.ray(p)
+                    return zone.count == 4 && zone.allSatisfy { simd_dot($0,r) > 0 }
+                }
+                return true
             }
+            if let p = puckPoint, !valid(p) { puckPoint = nil }
+            var left = 0.0, right = 1.0
+            if let p = bestPoint {
+                let framed = surface.framed(p)
+                if valid(framed) { bestPoint = framed }
+                if let a = bestPoint {
+                    left = Double(a.x)
+                    right = left
+                    for _ in 0..<10 {
+                        if left >= 0.01 && valid(CGPoint(x:left-0.01,y:Double(a.y))) { left -= 0.01 }
+                        if right <= 0.99 && valid(CGPoint(x:right+0.01,y:Double(a.y))) { right += 0.01 }
+                    }
+                    if !valid(a) { bestPoint = nil }
+                }
+            }
+            let evidence = PlayEvidence(time:now, players:bestCount, group:bestPoint, puck:puckPoint,
+                drift:drift, agreement:agreement, continuous:continuous, leftBound:left, rightBound:right)
+            let result = evidence.estimate()
+            bestPoint = result.point
+            detail = result.level + " • " + detail
+            history.push(pixel, flip:!rotated && pose == .landscapeLeft, input:evidence, point:bestPoint, area:area)
             if !usePuck { cue.reset() }
             Task { @MainActor [bestPoint, bestCount, detail] in
                 guard ProcessInfo.processInfo.systemUptime - now < 0.28 else { action(nil, 0, ""); return }
@@ -1390,6 +1525,16 @@ final class IceMap: @unchecked Sendable {
         motion.startDeviceMotionUpdates(using: .xArbitraryZVertical)
     }
     var count: Int { lock.withLock { marks.count } }
+    func applySuggestion(_ points:[CGPoint]) -> Bool {
+        guard points.count == 4, let v = view(), v.rate < 0.04 else { return false }
+        let rays = points.map { v.ray($0) }
+        guard planes(rays).count == 4 else { return false }
+        return lock.withLock {
+            guard marks.isEmpty else { return false }
+            marks = rays
+            return true
+        }
+    }
     func undo() { lock.withLock { if !marks.isEmpty { marks.removeLast() } } }
     fileprivate func view() -> IceView? {
         guard let sample = motion.deviceMotion, abs(ProcessInfo.processInfo.systemUptime - sample.timestamp) < 0.6 else { return nil }
@@ -1552,6 +1697,99 @@ actor UploadWatch: StreamBitRateStrategy {
             if strikes >= 2 { congested = true }
         case .status: strikes = max(0, strikes - 1)
         default: break
+        }
+    }
+}
+
+// Replay uses the same estimator as live capture and has no DockKit dependency.
+struct PlayEvidence: Codable, Sendable {
+    let time: Double
+    let players: Int
+    let group: CGPoint?
+    let puck: CGPoint?
+    let drift: Double
+    let agreement: Double
+    let continuous: Bool
+    let leftBound: Double
+    let rightBound: Double
+    func estimate() -> (point: CGPoint?, level: String) {
+        guard var point = group, players >= 2, agreement.isFinite,
+              leftBound <= rightBound else { return (nil, "Low") }
+        let strong = continuous && agreement >= 0.66 && (players >= 3 || puck != nil)
+        if let puck {
+            point.x += max(-0.04, min(0.04, (puck.x-point.x)*0.20))
+        }
+        if continuous && agreement >= 0.60 {
+            let lead = max(-0.045, min(0.045, drift * (strong ? 0.17 : 0.08)))
+            point.x += CGFloat(lead)
+        }
+        point.x = min(CGFloat(rightBound), max(CGFloat(leftBound), point.x))
+        return (point, strong ? "High" : "Medium")
+    }
+}
+
+struct PlaySample: Codable, Sendable {
+    let input: PlayEvidence
+    let recorded: CGPoint?
+    let jpeg: Data
+}
+final class PlayHistory: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "rink.replay", qos: .utility)
+    private let gate = DispatchSemaphore(value: 1)
+    private let context = CIContext(options: [.cacheIntermediates:false])
+    private var samples: [PlaySample] = []
+    static var folder: URL {
+        FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0]
+            .appendingPathComponent("PlayReview",isDirectory:true)
+    }
+    static func files() -> [URL] {
+        let urls = try? FileManager.default.contentsOfDirectory(at:folder,includingPropertiesForKeys:nil)
+        return (urls ?? []).filter { $0.pathExtension == "json" }.sorted { $0.lastPathComponent > $1.lastPathComponent }
+    }
+    func clear() { queue.async { [self] in samples.removeAll() } }
+    func push(_ pixel: CVPixelBuffer, flip: Bool, input: PlayEvidence, point: CGPoint?, area: [CGPoint]?) {
+        guard gate.wait(timeout:.now()) == .success else { return }
+        queue.async { [self] in
+            defer { gate.signal() }
+            var image = CIImage(cvPixelBuffer:pixel)
+            if flip { image = image.oriented(.down) }
+            let scale = 640/image.extent.width
+            image = image.transformed(by:CGAffineTransform(scaleX:scale,y:scale))
+            let w = 640, h = 360
+            guard let cg = context.createCGImage(image,from:image.extent),
+                  let ctx = CGContext(data:nil,width:w,height:h,bitsPerComponent:8,bytesPerRow:0,
+                    space:CGColorSpaceCreateDeviceRGB(),bitmapInfo:CGImageAlphaInfo.noneSkipLast.rawValue) else { return }
+            let frame = CGRect(x:0,y:0,width:w,height:h)
+            ctx.setFillColor(gray:0,alpha:1)
+            ctx.fill(frame)
+            if let area {
+                guard area.count >= 3 else { return }
+                ctx.addLines(between:area.map { CGPoint(x:$0.x*640,y:$0.y*360) })
+                ctx.closePath()
+                ctx.clip()
+            }
+            ctx.draw(cg,in:frame)
+            guard let result = ctx.makeImage(), let jpeg = UIImage(cgImage:result).jpegData(compressionQuality:0.55) else { return }
+            samples.removeAll { input.time - $0.input.time > 10 }
+            samples.append(PlaySample(input:input,recorded:point,jpeg:jpeg))
+        }
+    }
+    func save(_ done: @escaping @MainActor @Sendable (String) -> Void) {
+        queue.async { [self] in
+            let now = ProcessInfo.processInfo.systemUptime
+            let frames = samples.filter { now - $0.input.time <= 10 }
+            guard !frames.isEmpty else { Task { @MainActor in done("No recent Follow frames") }; return }
+            do {
+                let dir = Self.folder
+                try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:true)
+                var location = dir
+                var flags = URLResourceValues()
+                flags.isExcludedFromBackup = true
+                try location.setResourceValues(flags)
+                let file = dir.appendingPathComponent("Play-\(Int(Date().timeIntervalSince1970*1000)).json")
+                try JSONEncoder().encode(frames).write(to:file,options:[.atomic,.completeFileProtection])
+                Task { @MainActor in done("Saved \(frames.count) frames • Settings → Tracking review") }
+            } catch { Task { @MainActor in done("Could not save review. Check iPhone storage.") } }
         }
     }
 }

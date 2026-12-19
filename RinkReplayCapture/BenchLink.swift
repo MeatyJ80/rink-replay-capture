@@ -65,11 +65,16 @@ final class BenchLink: NSObject, ObservableObject, MCSessionDelegate, MCNearbySe
     private var advertiser: MCNearbyServiceAdvertiser?
     private var browser: MCNearbyServiceBrowser?
     private var peer: MCPeerID?
+    private var approvalSent = false
+    private var handshake: Task<Void, Never>?
     private var framePending = false
     private var lastSent = Date.distantPast
     private var issued: [UUID:Date] = [:]
     var started: Bool { session != nil }
     func close(_ reason: String = "Disconnected") {
+        handshake?.cancel()
+        handshake = nil
+        approvalSent = false
         advertiser?.stopAdvertisingPeer()
         browser?.stopBrowsingForPeers()
         advertiser = nil; browser = nil
@@ -102,7 +107,30 @@ final class BenchLink: NSObject, ObservableObject, MCSessionDelegate, MCNearbySe
     }
     func approve() {
         guard host, !pin.isEmpty, !paired else { return }
-        paired = true; status = "iPad paired"; send("approved")
+        guard !approvalSent, let session else { return }
+        approvalSent = true
+        status = "Waiting for iPad confirmation…"
+        repeatHandshake("approved", session)
+    }
+    private func repeatHandshake(_ message: String, _ link: MCSession) {
+        handshake?.cancel()
+        handshake = Task { @MainActor [weak self] in
+            for _ in 0..<10 {
+                guard let self, self.session === link, !self.paired, !Task.isCancelled else { return }
+                self.send(message)
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            }
+            guard let self, self.session === link, !self.paired else { return }
+            if self.host { self.close("No iPad confirmation. Pair again on both devices.") }
+            else { self.status = "Waiting for approval on iPhone. If already approved, disconnect and pair again." }
+        }
+    }
+    func retryPreview() {
+        guard paired else { return }
+        if host {
+            framePending = false
+            commands.send("preview")
+        } else { send("preview") }
     }
     private func send(_ value: String) { transmit(Data(value.utf8)) }
     private func transmit(_ data: Data) {
@@ -155,7 +183,7 @@ final class BenchLink: NSObject, ObservableObject, MCSessionDelegate, MCNearbySe
                 self.status = "Compare codes on both devices"
                 if !self.host {
                     self.pin = String(Int.random(in: 100000...999999))
-                    self.send(self.pin)
+                    self.repeatHandshake(self.pin, session)
                 }
             }
         }
@@ -164,22 +192,35 @@ final class BenchLink: NSObject, ObservableObject, MCSessionDelegate, MCNearbySe
         guard data.count <= 1000000 else { return }
         DispatchQueue.main.async {
             guard self.session === session, self.peer == peerID else { return }
+            if !self.host && !self.pin.isEmpty && data == Data("approved".utf8) {
+                self.handshake?.cancel()
+                self.paired = true
+                self.status = "Connected"
+                self.send("ready")
+                return
+            }
+            if self.host && self.approvalSent && !self.paired && data == Data("ready".utf8) {
+                self.handshake?.cancel()
+                self.paired = true
+                self.status = "iPad paired"
+                return
+            }
             if !self.paired {
                 let code = String(decoding: data.prefix(16), as: UTF8.self)
                 if self.host && self.pin.isEmpty && code.count == 6 && code.allSatisfy({ $0.isNumber }) { self.pin = code }
-                if !self.host && code == "approved" { self.paired = true; self.status = "Connected" }
+
                 return
             }
             if self.host {
                 guard data.count < 256, let text = String(data:data, encoding:.utf8) else { return }
+                if text == "preview" { self.retryPreview(); return }
                 if text == "ack" { self.framePending = false; return }
                 let parts = text.split(separator: "|", maxSplits: 1)
                 guard parts.count == 2, let uuid = UUID(uuidString: String(parts[0])), let date = self.issued[uuid],
                       Date().timeIntervalSince(date) < 4 else { return }
                 self.commands.send(String(parts[1]))
             } else if data.first == 255 {
-                self.preview = UIImage(data:data)
-                self.lastFrame = Date()
+                if let image = UIImage(data:data) { self.preview = image; self.lastFrame = Date() }
                 self.send("ack")
             } else if let value = try? JSONDecoder().decode(GameReport.self, from:data) {
                 self.report = value; self.received = Date()
@@ -201,6 +242,7 @@ struct PairPanel: View {
                 Text(host ? "Open Remote on your iPad. Both devices need Wi-Fi and Bluetooth on and Local Network access." : "On the iPhone open Settings → iPad remote → Pair iPad.")
                 Button(host ? "Pair iPad" : "Find camera") { link.begin(host: host) }.buttonStyle(.borderedProminent)
             }
+            if !link.peers.isEmpty { Text("Tap your camera below").foregroundStyle(.mint) }
             ForEach(link.peers, id: \.self) { item in
                 Button(item.displayName) { link.join(item) }.buttonStyle(.borderedProminent)
             }
@@ -249,6 +291,9 @@ struct TabletHome: View {
                                     Text(stale ? "Connection interrupted" : info.stream).font(.headline).foregroundStyle(stale ? .orange : .mint)
                                     Text(info.dock + "   •   " + info.battery + "   •   " + info.disk + "   •   " + info.heat)
                                         .font(.subheadline).foregroundStyle(info.heat == "Normal" ? Color.secondary : Color.orange)
+                                    if oldFrame || stale {
+                                        Button("Retry preview") { link.retryPreview() }.buttonStyle(.borderedProminent)
+                                    }
                                     if !info.message.isEmpty { Text(info.message).foregroundStyle(.orange) }
                                 }.frame(maxWidth:.infinity)
                                 ScrollView { controls }.frame(width: wide ? 304 : nil).disabled(stale)
@@ -295,7 +340,7 @@ struct TabletHome: View {
                                 }
                             }
                         }
-                        if oldFrame { Text("Waiting for preview").padding().background(.black.opacity(0.7)) }
+                        if oldFrame { Text(stale ? "Waiting for phone status" : "Phone connected • waiting for video").padding().background(.black.opacity(0.7)) }
                     }.frame(width:box.size.width,height:box.size.height).clipped().contentShape(Rectangle())
                         .onTapGesture { p in
                             if info.mapping && info.step < 7 && !oldFrame && !stale && info.landscape {
@@ -314,6 +359,7 @@ struct TabletHome: View {
                 RinkDiagram(count: info.step)
                 Text(info.step < 7 ? "Tap " + IceMap.steps[info.step] + " on preview" : "Check pins and return to center ice").bold()
                 HStack { key("Undo","undo"); key("Cancel","cancel") }
+                if info.step == 0 { key("Find ice","suggest").disabled(oldFrame) }
                 if info.step == 4 { key("Save recording area","area") }
                 if info.step < 4 { Text("For a recording area, leave headroom and save after four corners.").font(.caption) }
                 if info.step == 7 { key("Use rink","accept") }
@@ -323,6 +369,7 @@ struct TabletHome: View {
                 }.buttonStyle(.borderedProminent).tint(.red)
                     .disabled(!info.busy && (oldFrame || !info.landscape || info.start.isEmpty))
                 if !info.landscape { Text("Turn iPhone sideways").foregroundStyle(.orange) }
+                key("Bad Tracking","flag").tint(.orange)
                 HStack { key("Home −","h-"); key("Home +","h+") }
                 HStack { key("Away −","a-"); key("Away +","a+") }
                 HStack { key(info.running ? "Pause" : "Run clock","clock"); Menu("Period " + info.period) {
