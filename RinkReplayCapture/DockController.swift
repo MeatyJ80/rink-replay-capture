@@ -166,10 +166,15 @@ final class DockController: ObservableObject {
         }
     }
     func nudge(_ x: Double, _ y: Double) async {
+        let expected = epoch + 1
         await setSystemTracking(false)
-        guard !isSystemTracking, isConnected else { return }
+        guard expected == epoch, !Task.isCancelled, !isSystemTracking, isConnected else { return }
         brakeAfter(220)
         await move(pan: x * (reversePan ? -0.22 : 0.22), tilt: y * (reverseTilt ? -0.18 : 0.18))
+    }
+    func emergencyStop() async {
+        if isConnected { await setSystemTracking(false) }
+        else { clearFollow() }
     }
     func halt() async {
         clearFollow()
@@ -259,7 +264,7 @@ final class DockController: ObservableObject {
 
             guard id == epoch else { return }
             isSystemTracking = enabled
-            if !enabled { await stop() }
+            if !enabled { status = "Manual control enabled"; await stop(); return }
 
             status = enabled
                 ? "Apple tracking enabled"

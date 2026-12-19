@@ -11,12 +11,15 @@ final class CameraController: NSObject, ObservableObject,
     let scout = PlayerScout()
     private let scoutOutput = AVCaptureVideoDataOutput()
 
-    func prepareScout() async -> Bool {
+    func prepareScout(repair: Bool = false) async -> Bool {
         let session = session, out = scoutOutput, scout = scout
         guard !configuring, !isFinalizing else { return false }
         let recording = isRecording
         return await withCheckedContinuation { reply in
             queue.async {
+                if repair && !recording && session.outputs.contains(where: { $0 === out }) {
+                    scout.rebind(out)
+                }
                 if session.outputs.contains(where: { $0 is AVCaptureVideoDataOutput }) {
                     reply.resume(returning: true)
                     return
@@ -578,12 +581,15 @@ final class HockeyFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, 
     private var audioSlots = [StreamDestination: DispatchSemaphore]()
     private let ci = CIContext(options: [.cacheIntermediates: false])
     private var pools: [Int: CVPixelBufferPool] = [:]
-    private var lastSound = Date.distantPast
-    private var lastPicture = Date.distantPast
+    private var lastSound = [StreamDestination: Date]()
+    private var skips = [StreamDestination: Int]()
+    private var blocked = false
+    var areaChange: (@MainActor @Sendable (Bool) -> Void)?
+    private var lastPicture = [StreamDestination: Date]()
 
-    func health() async -> (video: Bool, audio: Bool) {
+    func health(_ service: StreamDestination) async -> (video: Bool, audio: Bool, drops: Int) {
         await withCheckedContinuation { c in
-            work.async { c.resume(returning: (Date().timeIntervalSince(self.lastPicture) < 4, Date().timeIntervalSince(self.lastSound) < 4)) }
+            work.async { c.resume(returning: (Date().timeIntervalSince(self.lastPicture[service] ?? .distantPast) < 4, Date().timeIntervalSince(self.lastSound[service] ?? .distantPast) < 4, self.skips[service] ?? 0)) }
         }
     }
 
@@ -592,6 +598,8 @@ final class HockeyFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, 
     }
     func route(_ service: StreamDestination, _ stream: RTMPStream?) {
         work.async {
+            self.lastPicture[service] = nil
+            self.lastSound[service] = nil
             self.targets[service] = stream
             self.videoSlots[service] = stream == nil ? nil : DispatchSemaphore(value: 3)
             self.audioSlots[service] = stream == nil ? nil : DispatchSemaphore(value: 4)
@@ -664,7 +672,12 @@ final class HockeyFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, 
     func captureOutput(_ output: AVCaptureOutput, didOutput sample: CMSampleBuffer, from connection: AVCaptureConnection) {
         if output === video, let area {
             polygon = area.visibleArea()
-            if let movie, let maskedFrame = compose(sample, width: mode.width, local: true) {
+            let unavailable = polygon.count < 3
+            if blocked != unavailable {
+                blocked = unavailable
+                if let change = areaChange { Task { @MainActor in change(unavailable) } }
+            }
+            if let movie, !movie.ended, let maskedFrame = compose(sample, width: mode.width, local: true) {
                 movie.push(maskedFrame, video: true)
             }
         } else {
@@ -680,12 +693,12 @@ final class HockeyFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, 
             for (service, stream) in targets {
                 let low = reduced.contains(service)
                 if low && !takeLow { continue }
-                guard let gate = videoSlots[service], gate.wait(timeout: .now()) == .success else { continue }
+                guard let gate = videoSlots[service], gate.wait(timeout: .now()) == .success else { skips[service, default: 0] += 1; continue }
                 if low {
                     if small == nil { small = compose(sample, width: 1280) }
                 } else if normal == nil { normal = compose(sample, width: mode.width) }
-                guard let frame = low ? small : normal else { gate.signal(); continue }
-                lastPicture = Date()
+                guard let frame = low ? small : normal else { gate.signal(); skips[service, default: 0] += 1; continue }
+                lastPicture[service] = Date()
                 Task {
                     defer { gate.signal() }
                     await stream.append(frame)
@@ -703,9 +716,9 @@ final class HockeyFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, 
             let pts = sample.presentationTimeStamp
             let time = AVAudioTime(hostTime: AVAudioTime.hostTime(forSeconds: pts.seconds),
                 sampleTime: CMTimeConvertScale(pts, timescale: Int32(fmt.sampleRate), method: .default).value, atRate: fmt.sampleRate)
-            lastSound = Date()
             for (service, stream) in targets {
                 guard let gate = audioSlots[service], gate.wait(timeout: .now()) == .success else { continue }
+                lastSound[service] = Date()
                 Task {
                     defer { gate.signal() }
                     await stream.append(pcm, when: time)
@@ -755,11 +768,13 @@ final class LiveGame: ObservableObject {
     private var jobs: [Task<Void, Never>] = []
     private var generation = UUID()
     private weak var camera: CameraController?
+    @Published private(set) var areaBlocked = false
     var summary: String {
         let remote: String = StreamDestination.allCases.compactMap { service in
             state[service].map { "\(service == .twitch ? "TW" : "YT") \($0)" }
         }.joined(separator: " · ")
-        return combined ? (remote.isEmpty ? local : local + " • " + remote) : remote
+        let line = combined ? (remote.isEmpty ? local : local + " • " + remote) : remote
+        return areaBlocked ? "Rink lost • video masked • " + line : line
     }
 
     func draw(_ b: ScoreboardController) {
@@ -807,6 +822,11 @@ final class LiveGame: ObservableObject {
         economy.removeAll()
         let token = UUID()
         generation = token
+        areaBlocked = false
+        source.areaChange = { [weak self] blocked in
+            guard let self, self.generation == token else { return }
+            self.areaBlocked = blocked
+        }
         combined = dock != nil
         gameDock = dock
         if dock != nil {
@@ -814,11 +834,13 @@ final class LiveGame: ObservableObject {
             let movie = GameMovie()
             source.movie = movie
             movie.progress = { [weak self] seconds, size in
-                guard let self, self.generation == token else { return }
+                guard let self, self.generation == token, self.local != "Local failed" else { return }
                 self.local = String(format: "REC %@ %02d:%02d", size, seconds / 60, seconds % 60)
             }
             movie.failure = { [weak self] in
                 guard let self, self.generation == token else { return }
+                self.local = "Local failed"
+                if ready.contains(where: { self.state[$0] != "Failed" && self.state[$0] != "No key" }) { return }
                 self.stop()
                 self.issue = "Local recording failed. Check free storage and try 1080p."
             }
@@ -841,11 +863,11 @@ final class LiveGame: ObservableObject {
             if let dock {
                 for _ in 0..<60 {
                     guard token == generation else { return }
-                    if local.hasPrefix("REC") { break }
+                    if local.hasPrefix("REC") || local == "Local failed" { break }
                     try? await Task.sleep(for: .milliseconds(100))
                 }
                 guard token == generation else { return }
-                guard local.hasPrefix("REC") else {
+                guard local.hasPrefix("REC") || local == "Local failed" else {
                     stop()
                     issue = "No video arrived. Try 1080p in landscape."
                     return
@@ -886,7 +908,7 @@ final class LiveGame: ObservableObject {
         guard generation == token, !Task.isCancelled else { return }
         state[service] = "Failed"
         if state.values.allSatisfy({ $0 == "Failed" || $0 == "No key" }) {
-            if combined {
+            if combined && local != "Local failed" {
                 issue = "Streams offline after retries. Local recording continues."
             } else {
                 stop()
@@ -928,7 +950,7 @@ final class LiveGame: ObservableObject {
                 try await Task.sleep(nanoseconds: 2_000_000_000)
                 guard await connection.connected, await stream.readyState == .publishing else { break }
                 let frames = await stream.currentFPS
-                let media = await feed.health()
+                let media = await feed.health(service)
                 guard token == generation else { break }
                 let slow = await monitor.congested
                 guard generation == token, !Task.isCancelled else { break }
@@ -950,6 +972,7 @@ final class LiveGame: ObservableObject {
                     goodChecks += 1
                     stalled = 0
                     state[service] = media.audio ? "LIVE " + profile.rawValue + (economy.contains(service) ? " • 2.1 Mbps" : "") : "Video • No mic"
+                    if media.drops > 0 { state[service, default: ""] += " • " + String(media.drops) + " skipped" }
                 } else {
                     stalled += 1
                     state[service] = "Video stalled"
@@ -1092,6 +1115,10 @@ final class PlayerScout: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
     }
     func orient(_ next: AVCaptureVideoOrientation) { lock.withLock { direction = next } }
 
+    func rebind(_ output: AVCaptureVideoDataOutput) {
+        output.setSampleBufferDelegate(nil, queue: nil)
+        output.setSampleBufferDelegate(self, queue: samples)
+    }
     func attach(_ output: AVCaptureVideoDataOutput, to session: AVCaptureSession) {
         output.alwaysDiscardsLateVideoFrames = true
         output.setSampleBufferDelegate(self, queue: samples)
@@ -1297,7 +1324,7 @@ final class GameMovie: @unchecked Sendable {
     private var picture: AVAssetWriterInput?
     private var sound: AVAssetWriterInput?
     private var first: CMTime?
-    private var ended = false
+    fileprivate private(set) var ended = false
     private var lastSecond = -1
     private var hasAudio = false
     var progress: (@MainActor @Sendable (Int, String) -> Void)?
@@ -1357,6 +1384,11 @@ final class GameMovie: @unchecked Sendable {
         }
     }
     func finish(_ done: @escaping @MainActor @Sendable (URL?, Bool) -> Void) {
+        guard !ended else {
+            if writer?.status == .writing { writer?.cancelWriting() }
+            Task { @MainActor in done(nil, false) }
+            return
+        }
         ended = true
         guard let writer, writer.status == .writing, lastSecond >= 0 else {
             Task { @MainActor in done(nil, false) }

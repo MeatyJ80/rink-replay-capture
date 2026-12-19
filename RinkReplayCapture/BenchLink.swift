@@ -79,7 +79,7 @@ final class BenchLink: NSObject, ObservableObject, MCSessionDelegate, MCNearbySe
         browser?.stopBrowsingForPeers()
         advertiser = nil; browser = nil
         session?.disconnect(); session = nil; peer = nil
-        paired = false; pin = ""; peers = []; preview = nil; framePending = false
+        lastPulse = .distantPast; stopNotice = ""; paired = false; pin = ""; peers = []; preview = nil; framePending = false
         report = GameReport(); received = .distantPast; lastFrame = .distantPast
         issued.removeAll()
         status = reason
@@ -125,6 +125,14 @@ final class BenchLink: NSObject, ObservableObject, MCSessionDelegate, MCNearbySe
             else { self.status = "Waiting for approval on iPhone. If already approved, disconnect and pair again." }
         }
     }
+    private(set) var lastPulse = Date.distantPast
+    @Published var stopNotice = ""
+    func requestStop() {
+        guard paired, !host else { return }
+        stopNotice = "Stop requested • awaiting phone"
+        send("emergency")
+    }
+    func confirmRequest() { if host && paired { send("stopReceived") } }
     func retryPreview() {
         guard paired else { return }
         if host {
@@ -202,7 +210,7 @@ final class BenchLink: NSObject, ObservableObject, MCSessionDelegate, MCNearbySe
             if self.host && self.approvalSent && !self.paired && data == Data("ready".utf8) {
                 self.handshake?.cancel()
                 self.paired = true
-                self.status = "iPad paired"
+                self.lastPulse = Date(); self.status = "iPad paired"
                 return
             }
             if !self.paired {
@@ -213,17 +221,26 @@ final class BenchLink: NSObject, ObservableObject, MCSessionDelegate, MCNearbySe
             }
             if self.host {
                 guard data.count < 256, let text = String(data:data, encoding:.utf8) else { return }
+                if text == "emergency" { self.commands.send(text); return }
                 if text == "preview" { self.retryPreview(); return }
                 if text == "ack" { self.framePending = false; return }
                 let parts = text.split(separator: "|", maxSplits: 1)
                 guard parts.count == 2, let uuid = UUID(uuidString: String(parts[0])), let date = self.issued[uuid],
                       Date().timeIntervalSince(date) < 4 else { return }
+                if parts[1] == "pulse" {
+                    self.lastPulse = max(self.lastPulse, date)
+                    return
+                }
                 self.commands.send(String(parts[1]))
+            } else if data == Data("stopReceived".utf8) {
+                self.stopNotice = "Phone received stop request"
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+                    if self?.stopNotice == "Phone received stop request" { self?.stopNotice = "" }
+                }
             } else if data.first == 255 {
-                if let image = UIImage(data:data) { self.preview = image; self.lastFrame = Date() }
-                self.send("ack")
+                if let image = UIImage(data:data) { self.preview = image; self.lastFrame = Date(); self.send("ack") }
             } else if let value = try? JSONDecoder().decode(GameReport.self, from:data) {
-                self.report = value; self.received = Date()
+                self.report = value; self.received = Date(); self.send(value.stamp.uuidString + "|pulse")
             }
         }
     }
@@ -262,6 +279,8 @@ struct TabletHome: View {
     @State private var camera = false
     @StateObject private var link = BenchLink()
     @State private var confirm = ""
+    @State private var expanded = false
+    @State private var lastRetry = Date.distantPast
     @State private var now = Date()
     @Environment(\.scenePhase) var phase
     private var info: GameReport { link.report }
@@ -294,9 +313,10 @@ struct TabletHome: View {
                                     if oldFrame || stale {
                                         Button("Retry preview") { link.retryPreview() }.buttonStyle(.borderedProminent)
                                     }
+                                    if !link.stopNotice.isEmpty { Text(link.stopNotice).foregroundStyle(.orange) }
                                     if !info.message.isEmpty { Text(info.message).foregroundStyle(.orange) }
                                 }.frame(maxWidth:.infinity)
-                                ScrollView { controls }.frame(width: wide ? 304 : nil).disabled(stale)
+                                if !expanded || info.mapping { ScrollView { controls }.frame(width: wide ? 304 : nil).disabled(stale) }
                             }.padding(14)
                         }
                     }
@@ -305,6 +325,8 @@ struct TabletHome: View {
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     if link.paired {
+                        Button("Stop gimbal", role: .destructive) { link.requestStop() }
+                        Button(expanded ? "Controls" : "Expand") { expanded.toggle() }.disabled(info.mapping)
                         Button("Disconnect") { link.close() }
                     }
                 }
@@ -318,7 +340,13 @@ struct TabletHome: View {
                 }
             }
             .preferredColorScheme(.dark)
-            .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { now = $0 }
+            .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { tick in
+                now = tick
+                if link.paired && phase == .active && oldFrame && tick.timeIntervalSince(lastRetry) >= 4 {
+                    lastRetry = tick
+                    link.retryPreview()
+                }
+            }
             .onChange(of: link.paired) { _, on in UIApplication.shared.isIdleTimerDisabled = on }
             .onChange(of: phase) { _, value in if value == .background { link.close() } }
         }

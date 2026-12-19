@@ -11,6 +11,8 @@ struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
 
     @StateObject private var bench = BenchLink()
+    @AppStorage("rink.stopOnLinkLoss") private var stopOnLinkLoss = true
+    @State private var linkTimedOut = false
     @State private var remoteNotice = ""
     @State private var thermal = ProcessInfo.processInfo.thermalState
     @State private var showControls = true
@@ -156,11 +158,13 @@ struct ContentView: View {
         }
         .onChange(of: bench.paired) { _, on in
             UIDevice.current.isBatteryMonitoringEnabled = on
+            linkTimedOut = false
             if on {
                 showSettings = false
                 beginPreview()
                 reportGame()
             } else {
+                if stopOnLinkLoss { Task { await dock.emergencyStop() } }
                 camera.scout.relay.set(nil)
                 remoteNotice = ""
             }
@@ -299,12 +303,12 @@ struct ContentView: View {
             reportGame()
         }
     }
-    private func beginPreview() {
+    private func beginPreview(repair: Bool = false) {
         camera.scout.relay.set { [weak bench] data in bench?.image(data) }
         Task { @MainActor in
             for _ in 0..<3 {
                 guard bench.paired else { return }
-                if await camera.prepareScout() { return }
+                if await camera.prepareScout(repair: repair && !cameraBusy && !live.active && !mapping && !dock.follows) { return }
                 try? await Task.sleep(for: .milliseconds(600))
             }
             if bench.paired { remoteNotice = "Camera video unavailable. Pair before recording or try 1080p." }
@@ -312,6 +316,12 @@ struct ContentView: View {
     }
     private func reportGame() {
         guard bench.paired else { return }
+        let expired = Date().timeIntervalSince(bench.lastPulse) > 5
+        if expired && !linkTimedOut && stopOnLinkLoss {
+            Task { await dock.emergencyStop() }
+            remoteNotice = "Remote timed out. Check gimbal before resuming."
+        }
+        linkTimedOut = expired
         var r = GameReport()
         r.home = board.home.name + " \(board.homeScore)"
         r.away = board.away.name + " \(board.awayScore)"
@@ -342,11 +352,19 @@ struct ContentView: View {
         bench.update(r)
     }
     private func remoteAction(_ value: String) {
-        guard bench.paired, scenePhase == .active else { return }
+        guard bench.paired else { return }
+        if value == "emergency" {
+            bench.confirmRequest()
+            Task { await dock.emergencyStop() }
+            return
+        }
+        guard scenePhase == .active else { return }
+        if value == "preview" { beginPreview(repair: true); return }
+        if stopOnLinkLoss && Date().timeIntervalSince(bench.lastPulse) > 5 && value != "stop" && value != "halt" { return }
         remoteNotice = ""
         defer { reportGame() }
         if value == "flag" { flagPlay(); return }
-        if value == "preview" { beginPreview(); return }
+        
         if value == "halt" { Task { await dock.halt() }; return }
         if value == "stop" {
             if live.active { live.stop() }
@@ -684,7 +702,11 @@ struct ContentView: View {
     private var settingsView: some View {
         NavigationStack {
             Form {
-                Section("iPad remote") { PairPanel(link: bench, host: true) }
+                Section("iPad remote") {
+                    PairPanel(link: bench, host: true)
+                    Toggle("Stop gimbal if iPad disconnects", isOn: $stopOnLinkLoss)
+                    Text("Update both devices. Recording and streaming continue if the remote disconnects.").font(.caption)
+                }
                 Section("Live") {
                     NavigationLink("Live broadcast") { StreamingSettings(live: live, camera: camera, board: board) }
                 }
