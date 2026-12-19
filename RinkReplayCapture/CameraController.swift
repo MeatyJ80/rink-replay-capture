@@ -439,6 +439,7 @@ struct CameraPreview: UIViewRepresentable {
 }
 
 import HaishinKit
+import RTMPHaishinKit
 import VideoToolbox
 
 // Live mode replaces the local movie output, then restores the recording configuration.
@@ -659,15 +660,15 @@ final class LiveGame: ObservableObject {
             guard let key = String(data: try service.readKey(), encoding: .utf8), !key.isEmpty else {
                 throw StreamDestination.KeyError.invalid
             }
-            var video = await stream.videoSettings
+            var video = VideoCodecSettings(expectedFrameRate: 30)
             video.videoSize = CGSize(width: 1280, height: 720)
             video.bitRate = 3_500_000
             video.maxKeyFrameIntervalDuration = 2
             video.allowFrameReordering = false
-            await stream.setVideoSettings(video)
-            var audio = await stream.audioSettings
+            try await stream.setVideoSettings(video)
+            var audio = AudioCodecSettings()
             audio.bitRate = 96_000
-            await stream.setAudioSettings(audio)
+            try await stream.setAudioSettings(audio)
             try Task.checkCancellation()
             _ = try await connection.connect(service.server)
             try Task.checkCancellation()
