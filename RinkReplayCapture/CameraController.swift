@@ -55,6 +55,7 @@ final class CameraController: NSObject, ObservableObject,
     @Published private(set) var configuring = false
     private var videoDirection: AVCaptureVideoOrientation = .portrait
 
+    var isWide: Bool { videoDirection == .landscapeLeft || videoDirection == .landscapeRight }
     func attachPreview(_ layer: AVCaptureVideoPreviewLayer) {
         preview = layer
         applyDirection()
@@ -495,7 +496,8 @@ extension CameraController {
         let session = session, movie = movieOutput, direction = videoDirection
         guard direction == .landscapeLeft || direction == .landscapeRight else { return false }
         let analysis = scoutOutput
-        let width = feed.movie == nil ? 1280 : (resolution == "4K" ? 3840 : resolution == "1080p" ? 1920 : 1280)
+        let width = feed.movie == nil ? feed.mode.width : max(feed.mode.width, resolution == "4K" ? 3840 : resolution == "1080p" ? 1920 : 1280)
+        let fps = feed.mode.fps
         feed.scout = scout
         status = "Connecting"
         let ok = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
@@ -508,15 +510,15 @@ extension CameraController {
                     let format = device.formats.first(where: { f in
                         let size = CMVideoFormatDescriptionGetDimensions(f.formatDescription)
                         return Int(size.width) == width && Int(size.height) == width * 9 / 16 &&
-                            f.videoSupportedFrameRateRanges.contains { $0.minFrameRate <= 30 && $0.maxFrameRate >= 30 }
+                            f.videoSupportedFrameRateRanges.contains { $0.minFrameRate <= Double(fps) && $0.maxFrameRate >= Double(fps) }
                     }) else { cont.resume(returning: false); return }
                 if session.outputs.contains(where: { $0 === analysis }) { session.removeOutput(analysis) }
                 if session.outputs.contains(where: { $0 === movie }) { session.removeOutput(movie) }
                 do {
                     try device.lockForConfiguration()
                     device.activeFormat = format
-                    device.activeVideoMinFrameDuration = CMTime(value: 1, timescale: 30)
-                    device.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: 30)
+                    device.activeVideoMinFrameDuration = CMTime(value: 1, timescale: Int32(fps))
+                    device.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: Int32(fps))
                     device.unlockForConfiguration()
                     feed.scout?.ice.lens(device)
                 } catch { cont.resume(returning: false); return }
@@ -558,6 +560,9 @@ extension CameraController {
 }
 
 final class HockeyFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureAudioDataOutputSampleBufferDelegate, @unchecked Sendable {
+    var mode = BroadcastMode.standard
+    private var reduced = Set<StreamDestination>()
+    private var lastLowPTS = -1.0
     var movie: GameMovie?
     var scout: PlayerScout?
     let video = AVCaptureVideoDataOutput()
@@ -567,7 +572,7 @@ final class HockeyFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, 
     private var graphic: CGImage?
     private let slots = DispatchSemaphore(value: 4)
     private let ci = CIContext(options: [.cacheIntermediates: false])
-    private var pool: CVPixelBufferPool?
+    private var pools: [Int: CVPixelBufferPool] = [:]
     private var lastSound = Date.distantPast
     private var lastPicture = Date.distantPast
 
@@ -577,6 +582,9 @@ final class HockeyFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, 
         }
     }
 
+    func lower(_ service: StreamDestination) {
+        work.async { self.reduced.insert(service) }
+    }
     func route(_ service: StreamDestination, _ stream: RTMPStream?) {
         work.async { self.targets[service] = stream }
     }
@@ -585,24 +593,29 @@ final class HockeyFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, 
         work.async { self.graphic = image }
     }
 
-    private func compose(_ sample: CMSampleBuffer) -> CMSampleBuffer? {
+    private func compose(_ sample: CMSampleBuffer, width: Int) -> CMSampleBuffer? {
         guard let source = sample.imageBuffer else { return nil }
+        let height = width * 9 / 16
+        var pool = pools[width]
         if pool == nil {
             let props: [String: Any] = [
                 kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-                kCVPixelBufferWidthKey as String: 1280, kCVPixelBufferHeightKey as String: 720,
+                kCVPixelBufferWidthKey as String: width, kCVPixelBufferHeightKey as String: height,
                 kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()
             ]
             CVPixelBufferPoolCreate(nil, nil, props as CFDictionary, &pool)
+            pools[width] = pool
         }
         var dest: CVPixelBuffer?
         guard let pool, CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(nil, pool,
             [kCVPixelBufferPoolAllocationThresholdKey as String: 12] as CFDictionary, &dest) == 0,
             let dest else { return nil }
-        let scale = 1280.0 / CGFloat(CVPixelBufferGetWidth(source))
+        let scale = CGFloat(width) / CGFloat(CVPixelBufferGetWidth(source))
         var image = CIImage(cvPixelBuffer: source).transformed(by: CGAffineTransform(scaleX: scale, y: scale))
         if let graphic {
-            let layer = CIImage(cgImage: graphic).transformed(by: CGAffineTransform(translationX: 0, y: 720 - CGFloat(graphic.height)))
+            let factor = CGFloat(width) / CGFloat(graphic.width)
+            let layer = CIImage(cgImage: graphic).transformed(by: CGAffineTransform(scaleX: factor, y: factor))
+                .transformed(by: CGAffineTransform(translationX: 0, y: CGFloat(height) - factor * CGFloat(graphic.height)))
             image = layer.composited(over: image)
         }
         ci.render(image, to: dest)
@@ -622,11 +635,18 @@ final class HockeyFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, 
         guard !targets.isEmpty, slots.wait(timeout: .now()) == .success else { return }
         let streams = Array(targets.values)
         if output === video {
-            guard let frame = compose(sample) else { slots.signal(); return }
+            let high = targets.filter { !reduced.contains($0.key) }.map { $0.value }
+            let low = targets.filter { reduced.contains($0.key) }.map { $0.value }
+            let pts = sample.presentationTimeStamp.seconds
+            let normal = high.isEmpty ? nil : compose(sample, width: mode.width)
+            let small = low.isEmpty || pts - lastLowPTS < 0.032 ? nil : compose(sample, width: 1280)
+            if small != nil { lastLowPTS = pts }
+            guard normal != nil || small != nil else { slots.signal(); return }
             lastPicture = Date()
             Task { [slots] in
                 defer { slots.signal() }
-                for stream in streams { await stream.append(frame) }
+                if let normal { for stream in high { await stream.append(normal) } }
+                if let small { for stream in low { await stream.append(small) } }
             }
         } else {
             let count = AVAudioFrameCount(sample.numSamples)
@@ -650,6 +670,10 @@ final class HockeyFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, 
 
 @MainActor
 final class LiveGame: ObservableObject {
+    @Published var mode = BroadcastMode(rawValue: UserDefaults.standard.string(forKey: "stream.mode") ?? "") ?? .standard {
+        didSet { UserDefaults.standard.set(mode.rawValue, forKey: "stream.mode") }
+    }
+    private var reduced = Set<StreamDestination>()
     @Published var selected = Set<StreamDestination>() {
         didSet {
             if selected.isEmpty { oneTap = false }
@@ -724,6 +748,8 @@ final class LiveGame: ObservableObject {
             return
         }
         let source = HockeyFeed()
+        source.mode = mode
+        reduced.removeAll()
         let token = UUID()
         generation = token
         combined = dock != nil
@@ -754,7 +780,7 @@ final class LiveGame: ObservableObject {
             guard token == generation else { return }
             guard ok else {
                 stop()
-                issue = "Start in landscape with the camera ready and microphone enabled. Check microphone access or try 1080p for Record + Live."
+                issue = "Start in landscape with the camera ready and microphone enabled. Check microphone access and try a lower resolution or 30 fps."
                 return
             }
             if let dock {
@@ -789,6 +815,7 @@ final class LiveGame: ObservableObject {
             let healthy = await attempt(service, feed: feed, token: token)
             guard generation == token, !Task.isCancelled else { return }
             if healthy { retry = 0 }
+            if state[service] == "Switching to 720p" { try? await Task.sleep(for: .seconds(1)); continue }
             guard retry < delays.count else { break }
             let delay = delays[retry]
             retry += 1
@@ -816,9 +843,12 @@ final class LiveGame: ObservableObject {
             guard let key = String(data: try service.readKey(), encoding: .utf8), !key.isEmpty else {
                 throw StreamDestination.KeyError.invalid
             }
-            var video = VideoCodecSettings(expectedFrameRate: 30)
-            video.videoSize = CGSize(width: 1280, height: 720)
-            video.bitRate = 3_500_000
+            let profile = reduced.contains(service) ? BroadcastMode.standard : feed.mode
+            var video = VideoCodecSettings(expectedFrameRate: Double(profile.fps))
+            video.videoSize = CGSize(width: profile.width, height: profile.width * 9 / 16)
+            video.bitRate = profile.rate(service)
+            let monitor = UploadWatch(limit: video.bitRate)
+            await stream.setBitRateStrategy(monitor)
             video.maxKeyFrameIntervalDuration = 2
             video.allowFrameReordering = false
             try await stream.setVideoSettings(video)
@@ -839,10 +869,20 @@ final class LiveGame: ObservableObject {
                 let frames = await stream.currentFPS
                 let media = await feed.health()
                 guard token == generation else { break }
+                if profile != .standard {
+                    let slow = await monitor.congested
+                    if slow || ProcessInfo.processInfo.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue {
+                        guard generation == token, !Task.isCancelled else { break }
+                        reduced.insert(service)
+                        feed.lower(service)
+                        state[service] = "Switching to 720p"
+                        break
+                    }
+                }
                 if media.video && frames > 0 {
                     goodChecks += 1
                     stalled = 0
-                    state[service] = media.audio ? "LIVE" : "Video • No mic"
+                    state[service] = media.audio ? "LIVE " + profile.rawValue : "Video • No mic"
                 } else {
                     stalled += 1
                     if stalled >= 5 { break }
@@ -898,13 +938,14 @@ final class PlayerScout: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
     private var direction = AVCaptureVideoOrientation.portrait
     private var busy = false
     private var last = 0.0
+    let relay = PreviewRelay()
     let ice = IceMap()
     private let cue = PuckCue()
     private var assist = false
     func enablePuck(_ enabled: Bool) { lock.withLock { assist = enabled } }
     typealias Handler = @MainActor @Sendable (CGPoint?, Int, String) -> Void
     private var target: Handler?
-    var enabled: Bool { lock.withLock { target != nil } }
+    var enabled: Bool { relay.enabled || lock.withLock { target != nil } }
     func listen(_ action: Handler?) { lock.withLock { target = action } }
     func orient(_ next: AVCaptureVideoOrientation) { lock.withLock { direction = next } }
 
@@ -920,6 +961,7 @@ final class PlayerScout: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
         submit(sampleBuffer, rotated: false)
     }
     func submit(_ sample: CMSampleBuffer, rotated: Bool) {
+        relay.push(sample, direction: lock.withLock { direction }, rotated: rotated)
         let now = ProcessInfo.processInfo.systemUptime
         lock.lock()
         guard let action = target, !busy, now - last >= 0.15,
@@ -1021,7 +1063,7 @@ final class GameMovie: @unchecked Sendable {
                 file.movieFragmentInterval = CMTime(seconds: 5, preferredTimescale: 600)
                 let v = AVAssetWriterInput(mediaType: .video, outputSettings: [
                     AVVideoCodecKey: AVVideoCodecType.hevc, AVVideoWidthKey: width, AVVideoHeightKey: height,
-                    AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: width >= 3840 ? 32000000 : 9000000]
+                    AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: width >= 3840 ? 36000000 : 12000000]
                 ])
                 let a = AVAssetWriterInput(mediaType: .audio, outputSettings: [
                     AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 48000,
@@ -1254,5 +1296,37 @@ private final class PuckCue {
         let magnitude = hypot(travelX,travelY) * hypot(last.x,last.y)
         guard dot > magnitude * 0.65, hypot(travelX-last.x,travelY-last.y) < 0.045 else { return nil }
         return next
+    }
+}
+
+enum BroadcastMode: String, CaseIterable, Sendable {
+    case standard = "720p30"
+    case full = "1080p30"
+    case sport = "1080p60"
+    var width: Int { self == .standard ? 1280 : 1920 }
+    var fps: Int { self == .sport ? 60 : 30 }
+    func rate(_ dest: StreamDestination) -> Int {
+        switch self {
+        case .standard: return 3500000
+        case .full: return dest == .twitch ? 4500000 : 7000000
+        case .sport: return dest == .twitch ? 6000000 : 9500000
+        }
+    }
+}
+
+actor UploadWatch: StreamBitRateStrategy {
+    let mamimumVideoBitRate: Int
+    let mamimumAudioBitRate = 96000
+    private var strikes = 0
+    private(set) var congested = false
+    init(limit: Int) { mamimumVideoBitRate = limit }
+    func adjustBitrate(_ event: NetworkMonitorEvent, stream: some StreamConvertible) async {
+        switch event {
+        case .publishInsufficientBWOccured(_):
+            strikes += 1
+            if strikes >= 2 { congested = true }
+        case .status: strikes = max(0, strikes - 1)
+        default: break
+        }
     }
 }

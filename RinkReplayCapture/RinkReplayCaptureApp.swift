@@ -6,8 +6,11 @@ struct RinkReplayCaptureApp: App {
 
     var body: some Scene {
         WindowGroup {
-            ContentView()
-                .environmentObject(dock)
+            Group {
+                if UIDevice.current.userInterfaceIdiom == .pad { TabletHome() }
+                else { ContentView() }
+            }.environmentObject(dock)
         }
     }
 }
+

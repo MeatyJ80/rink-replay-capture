@@ -10,6 +10,9 @@ struct ContentView: View {
 
     @Environment(\.scenePhase) private var scenePhase
 
+    @StateObject private var bench = BenchLink()
+    @State private var remoteNotice = ""
+    @State private var thermal = ProcessInfo.processInfo.thermalState
     @State private var showControls = true
     @State private var showSettings = false
     @State private var showScoreSettings = false
@@ -106,6 +109,7 @@ struct ContentView: View {
 
                     if showControls || cameraBusy {
                         statusBar
+                        if thermal.rawValue >= 2 { Text(heat).bold().padding(6).background(.red, in: Capsule()).foregroundStyle(.white) }
                     }
 
                     Spacer(minLength: 0)
@@ -125,6 +129,23 @@ struct ContentView: View {
             .frame(width: turn ? size.height : size.width, height: turn ? size.width : size.height)
             .rotationEffect(.degrees(turn ? (pose == .landscapeLeft ? 90 : -90) : 0))
             .position(x: size.width / 2, y: size.height / 2)
+        }
+        .onReceive(bench.commands) { remoteAction($0) }
+        .onReceive(Timer.publish(every: 0.75, on: .main, in: .common).autoconnect()) { _ in reportGame() }
+        .onReceive(NotificationCenter.default.publisher(for: ProcessInfo.thermalStateDidChangeNotification)) { _ in
+            thermal = ProcessInfo.processInfo.thermalState
+        }
+        .onChange(of: bench.paired) { _, on in
+            UIDevice.current.isBatteryMonitoringEnabled = on
+            if on {
+                camera.scout.relay.set { [weak bench] data in bench?.image(data) }
+                Task {
+                    if !(await camera.prepareScout()) { remoteNotice = "Preview unavailable. Pair before recording." }
+                }
+            } else {
+                camera.scout.relay.set(nil)
+                remoteNotice = ""
+            }
         }
         .onAppear {
             UIDevice.current.beginGeneratingDeviceOrientationNotifications()
@@ -200,6 +221,7 @@ struct ContentView: View {
                 mapping = false
                 markCount = 0
                 camera.scout.ice.reset()
+                bench.close()
                 live.stop(background: true)
                 camera.stop()
                 board.stopClock()
@@ -208,6 +230,99 @@ struct ContentView: View {
                     await dock.halt()
                 }
             }
+        }
+    }
+
+
+    private var remoteTitle: String {
+        live.oneTap ? "Record + broadcast to " + live.channels + " • " + live.mode.rawValue : "Record on iPhone"
+    }
+    private var heat: String {
+        switch ProcessInfo.processInfo.thermalState {
+        case .nominal: return "Normal"
+        case .fair: return "Warm"
+        case .serious: return "Hot • cool phone"
+        case .critical: return "Critical heat"
+        default: return "Unknown"
+        }
+    }
+    private func reportGame() {
+        guard bench.paired else { return }
+        var r = GameReport()
+        r.home = board.home.name + " \(board.homeScore)"
+        r.away = board.away.name + " \(board.awayScore)"
+        r.period = board.period
+        r.clock = "P" + board.period + " " + board.clockText
+        r.running = board.clockRunning
+        r.connected = dock.isConnected
+        r.follow = dock.follows
+        r.dock = dock.status
+        r.mapping = mapping
+        r.step = markCount
+        if mapping { r.pins = camera.scout.ice.projected() }
+        r.busy = cameraBusy
+        r.landscape = camera.isWide
+        r.start = remoteTitle
+        r.message = live.issue ?? remoteNotice
+        r.heat = heat
+        r.stream = live.active ? live.summary : camera.isRecording ? "REC " + recordingTime : camera.status
+        let battery = UIDevice.current.batteryLevel
+        r.battery = battery < 0 ? "Battery —" : "\(Int(battery * 100))%"
+        if let values = try? FileManager.default.attributesOfFileSystem(forPath: NSHomeDirectory()),
+           let bytes = values[.systemFreeSize] as? NSNumber {
+            r.disk = String(format: "%.1f GB free", bytes.doubleValue / 1e9)
+        }
+        bench.update(r)
+    }
+    private func remoteAction(_ value: String) {
+        guard bench.paired, scenePhase == .active else { return }
+        remoteNotice = ""
+        defer { reportGame() }
+        if value == "stop" {
+            if live.active { live.stop() }
+            else if camera.isRecording { camera.stopRecording() }
+            return
+        }
+        guard !showSettings && !showScoreSettings && !showLiveInfo && !showAIInfo else {
+            remoteNotice = "Close the open panel on the iPhone first."
+            return
+        }
+        if ["left","right","up","down"].contains(value) {
+            guard dock.isConnected else { return }
+            let x: Double = value == "left" ? -1 : value == "right" ? 1 : 0
+            let y: Double = value == "up" ? 1 : value == "down" ? -1 : 0
+            Task { await dock.nudge(x,y) }
+            return
+        }
+        let ice = camera.scout.ice
+        if mapping {
+            if value == "cancel" { ice.cancelSetup(); mapping = false }
+            if value == "undo" { ice.undo() }
+            if value == "accept" && ice.count == 7 { ice.finishSetup(); mapping = false }
+            let parts = value.split(separator:":")
+            if parts.count == 4, parts[0] == "pin", Int(parts[1]) == ice.count, camera.isWide,
+               let x = Double(parts[2]), let y = Double(parts[3]), (0...1).contains(x), (0...1).contains(y) {
+                remoteNotice = ice.mark(at: CGPoint(x:x,y:y)) ?? ""
+            }
+            markCount = ice.count
+            return
+        }
+        switch value {
+        case "h+", "h-", "a+", "a-": board.changeScore(homeTeam:value.hasPrefix("h"),amount:value.hasSuffix("+") ? 1 : -1)
+        case "clock": board.showClock = true; board.toggleClock()
+        case "period:1","period:2","period:3","period:OT": board.period = String(value.dropFirst(7))
+        case "z1","z2","z3": camera.setZoom(value == "z1" ? 1 : value == "z2" ? 2 : 3)
+        case "halt": Task { await dock.halt() }
+        case "follow": if dock.isConnected { Task { await dock.follow(camera) } }
+        case "map":
+            guard !cameraBusy, !camera.configuring, camera.position == .back, camera.isWide else { remoteNotice = "Use rear camera in landscape before recording."; return }
+            if dock.isConnected { Task { await dock.setSystemTracking(false); await dock.halt() } }
+            ice.begin(); markCount = 0; mapping = true
+        default:
+            guard value == "start:" + remoteTitle, !cameraBusy, !live.saving, !camera.configuring,
+                  camera.isWide, camera.status == "Camera active" else { return }
+            live.issue = nil
+            if live.oneTap { live.start(camera, board: board, dock: dock) } else { camera.startRecording() }
         }
     }
 
@@ -221,6 +336,7 @@ struct ContentView: View {
             }
             .accessibilityHint("Switch between rear and front cameras")
             .disabled(cameraBusy || camera.configuring)
+            if bench.paired { Image(systemName: "ipad").foregroundStyle(.cyan) }
             Label(
                 dock.follows ? dock.status : dock.isConnected ? "Gimbal" : "No gimbal",
                 systemImage: dock.isConnected
@@ -489,6 +605,7 @@ struct ContentView: View {
     private var settingsView: some View {
         NavigationStack {
             Form {
+                Section("iPad remote") { PairPanel(link: bench, host: true) }
                 Section("Live") {
                     NavigationLink("Live broadcast") { StreamingSettings(live: live, camera: camera, board: board) }
                 }
@@ -577,17 +694,17 @@ struct ContentView: View {
 
                 Section("Development") {
                     Label(
-                        "RinkScan - Planned",
+                        "Guided rink setup",
                         systemImage: "viewfinder"
                     )
 
                     Label(
-                        "Hockey AI - Planned",
+                        "Player tracking • Beta",
                         systemImage: "brain"
                     )
 
                     Label(
-                        "Live broadcast • 720p30",
+                        "Live broadcast • \(live.mode.rawValue)",
                         systemImage: "antenna.radiowaves.left.and.right"
                     )
 
@@ -701,6 +818,13 @@ private struct StreamingSettings: View {
 
     var body: some View {
         Form {
+            Section("Stream quality") {
+                Picker("Quality", selection: $live.mode) {
+                    ForEach(BroadcastMode.allCases, id: \.self) { mode in Text(mode.rawValue).tag(mode) }
+                }.pickerStyle(.segmented).disabled(live.active)
+                Text("HD switches to 720p30 on sustained congestion or high heat. This briefly reconnects the stream. Combined recording uses the selected stream frame rate and at least the stream resolution.")
+                    .font(.footnote)
+            }
             Section("Destinations") {
                 ForEach(StreamDestination.allCases, id: \.rawValue) { service in
                     Toggle(service.rawValue, isOn: Binding(get: { live.selected.contains(service) }, set: { enabled in
@@ -714,7 +838,7 @@ private struct StreamingSettings: View {
                     Toggle("Record + Live + Follow", isOn: $live.oneTap)
                         .disabled(live.selected.isEmpty || camera.isRecording || live.saving)
                     if live.oneTap {
-                        Text("Record starts a 30 fps movie, follows players with MOGO and broadcasts immediately to \(destinations) where a key is saved. Missing keys are skipped. This setting stays on. Close this screen and tap Record in landscape.")
+                        Text("Record starts a \(live.mode.fps) fps movie, follows players with MOGO and broadcasts immediately to \(destinations) where a key is saved. Missing keys are skipped. This setting stays on. Close this screen and tap Record in landscape.")
                             .font(.subheadline.bold()).foregroundStyle(.orange)
                     }
                     if !live.oneTap {
@@ -741,7 +865,7 @@ private struct StreamingSettings: View {
                             .font(.subheadline)
                     }
                     Toggle("Show scoreboard on stream", isOn: $board.showScoreboard)
-                    Text("720p at 30 fps • Microphone required. Keep the app open while streaming.")
+                    Text("\(live.mode.rawValue) • Microphone required. Keep the app open while streaming.")
                         .font(.footnote)
                 }
             }
