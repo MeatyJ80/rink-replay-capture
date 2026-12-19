@@ -1121,6 +1121,7 @@ final class IceMap: @unchecked Sendable {
     private let motion = CMMotionManager()
     private let lock = NSLock()
     private var marks: [Ray] = []
+    private var backup: [Ray] = []
     private var focal = 0.65
     static let steps = ["Far left boards", "Far right boards", "Near right boards", "Near left boards", "Center ice", "Left goal", "Right goal"]
     func lens(_ device: AVCaptureDevice) {
@@ -1128,11 +1129,11 @@ final class IceMap: @unchecked Sendable {
         lock.withLock { focal = f }
     }
     func reset() {
-        lock.withLock { marks.removeAll() }
+        lock.withLock { marks.removeAll(); backup.removeAll() }
         motion.stopDeviceMotionUpdates()
     }
     func begin() {
-        reset()
+        lock.withLock { backup = marks; marks.removeAll() }
         activate()
     }
     func activate() {
@@ -1154,23 +1155,38 @@ final class IceMap: @unchecked Sendable {
         let rate = simd_length(Ray(spin.x, spin.y, spin.z))
         return lock.withLock { IceView(forward: f, focal: focal, marks: marks, right: right, rate: rate) }
     }
-    func mark() -> String? {
+    func cancelSetup() {
+        lock.withLock { marks = backup; backup.removeAll() }
+        if count == 0 { motion.stopDeviceMotionUpdates() }
+    }
+    func finishSetup() { lock.withLock { backup.removeAll() } }
+    func projected() -> [CGPoint?] {
+        guard let v = view(), v.focal > 0 else { return [] }
+        return v.marks.map { r -> CGPoint? in
+            let depth = simd_dot(r, v.forward)
+            guard depth > 0.05 else { return nil }
+            let x = 0.5 + simd_dot(r, v.right) / (2.0 * v.focal * depth)
+            let y = 0.5 - simd_dot(r, v.up) / (1.125 * v.focal * depth)
+            return CGPoint(x: x, y: y)
+        }
+    }
+    func mark(at point: CGPoint = CGPoint(x: 0.5, y: 0.5)) -> String? {
         guard let v = view() else { return "Hold steady • waiting for motion data" }
         guard v.rate < 0.055 else { return "Hold still before marking" }
-        let r = v.forward
-        if v.marks.contains(where: { simd_dot(r, $0) > 0.99995 }) { return "Aim at a different point" }
+        let r = v.ray(point)
+        if v.marks.contains(where: { simd_dot(r, $0) > 0.99995 }) { return "Already marked here" }
         if v.marks.count == 4 {
             for i in 0..<4 {
                 let normal = simd_cross(v.marks[i], v.marks[(i+1)%4])
                 let side = simd_dot(normal, r)
                 if abs(side) < 0.00001 || side * simd_dot(normal, v.marks[(i+2)%4]) <= 0 || side * simd_dot(normal, v.marks[(i+3)%4]) <= 0 {
-                    return "Center outside boards • redo corners"
+                    return "Check corners or tap center again"
                 }
             }
         }
         if v.marks.count >= 5 {
             let check = IceView(forward: r, focal: v.focal, marks: Array(v.marks.prefix(5)) + [r,r], right: v.right, rate: v.rate)
-            if !check.inside(r) { return "Aim inside the boards" }
+            if !check.inside(r) { return "Tap inside the boards" }
         }
         if v.marks.count < 7 { lock.withLock { marks.append(r) } }
         return nil

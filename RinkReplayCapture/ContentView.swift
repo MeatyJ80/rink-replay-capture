@@ -61,11 +61,16 @@ struct ContentView: View {
             let landscape = wide || turn
             let size = geometry.size
 
+            let w = turn ? size.height : size.width
+            let h = turn ? size.width : size.height
+            let window = max(1, min(w - 256, (h - 8) * 16 / 9))
             ZStack {
                 Color.black.ignoresSafeArea()
 
                 CameraPreview(camera: camera, direction: direction(wide: wide))
-                    .ignoresSafeArea()
+                    .frame(width: mapping && landscape ? window : nil, height: mapping && landscape ? window * 9 / 16 : nil)
+                    .ignoresSafeArea(edges: mapping ? [] : .all)
+                    .allowsHitTesting(!mapping)
                     .contentShape(Rectangle())
                     .gesture(
                         MagnifyGesture()
@@ -92,7 +97,7 @@ struct ContentView: View {
                     )
 
                 if mapping {
-                    RinkGuide(ice: camera.scout.ice, dock: dock, mapping: $mapping, count: $markCount, wide: landscape)
+                    RinkGuide(ice: camera.scout.ice, dock: dock, mapping: $mapping, count: $markCount, wide: landscape, window: window)
                 } else {
                 VStack(spacing: 8) {
                     if board.showScoreboard {
@@ -266,6 +271,7 @@ struct ContentView: View {
     private var landscapeControls: some View {
         HStack(alignment: .bottom, spacing: 12) {
             VStack(alignment: .leading, spacing: 10) {
+                setupButton
                 trackingMenu
 
                 controlButton(
@@ -304,7 +310,7 @@ struct ContentView: View {
 
     private var portraitControls: some View {
         VStack(spacing: 18) {
-            trackingMenu
+            HStack { setupButton; trackingMenu }
 
             zoomControls
 
@@ -334,6 +340,26 @@ struct ContentView: View {
             }
         }
         .padding(.bottom, 12)
+    }
+
+    @ViewBuilder private var setupButton: some View {
+            if !cameraBusy && !dock.follows {
+                Button {
+                    guard !camera.configuring, !cameraBusy else { return }
+                    mapping = true
+                    if dock.isConnected {
+                        Task { await dock.setSystemTracking(false); await dock.halt() }
+                    }
+                    camera.scout.ice.begin()
+                    markCount = 0
+                } label: {
+                    Label(markCount == 7 ? "Rink ready" : "Set up rink", systemImage: markCount == 7 ? "checkmark.circle.fill" : "viewfinder")
+                        .font(.caption.bold()).padding(.horizontal, 12).frame(minHeight: 44)
+                        .foregroundStyle(.black).background(markCount == 7 ? Color.mint : Color.cyan, in: Capsule())
+                }
+                .disabled(camera.configuring || camera.position != .back || live.saving)
+            }
+
     }
 
     private var trackingMenu: some View {
@@ -870,42 +896,135 @@ private struct GimbalPanel: View {
     }
 }
 
+private struct RinkDiagram: View {
+    let count: Int
+    private let spots = [CGPoint(x:12,y:12), CGPoint(x:94,y:12), CGPoint(x:94,y:52),
+                         CGPoint(x:12,y:52), CGPoint(x:53,y:32), CGPoint(x:20,y:32), CGPoint(x:86,y:32)]
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 16).fill(Color.white.opacity(0.96)).frame(width: 96, height: 54)
+            ForEach([37,53,69], id: \.self) { x in
+                Rectangle().fill(x == 53 ? Color.red : Color.blue).frame(width: 1, height: 52)
+                    .position(x: CGFloat(x), y: 32)
+            }
+            Circle().stroke(Color.blue).frame(width: 16, height: 16)
+            ForEach(0..<7, id: \.self) { i in
+                Circle().fill(i == count ? Color.yellow : i < count ? Color.mint : Color.gray)
+                    .overlay(Circle().stroke(Color.black, lineWidth: i == count ? 2 : 1))
+                    .frame(width: i == count ? 16 : 8, height: i == count ? 16 : 8)
+                    .position(spots[i])
+            }
+        }.frame(width: 106, height: 64)
+    }
+}
+
 private struct RinkGuide: View {
     let ice: IceMap
     @ObservedObject var dock: DockController
     @Binding var mapping: Bool
     @Binding var count: Int
     let wide: Bool
+    let window: CGFloat
     @State private var hint: String?
+    @State private var last = Date.distantPast
+    private var done: Bool { count == 7 }
+    private func cancel() {
+        ice.cancelSetup()
+        count = ice.count
+        mapping = false
+    }
+    private func mark(_ point: CGPoint) {
+        guard !done, Date().timeIntervalSince(last) > 0.35 else { return }
+        last = Date()
+        hint = ice.mark(at: point)
+        count = ice.count
+        if hint == nil { UIImpactFeedbackGenerator(style: .medium).impactOccurred() }
+    }
+    private var guide: some View {
+        VStack(spacing: 6) {
+            Text(done ? "REVIEW" : "STEP \(count + 1) OF 7").font(.caption.bold()).foregroundStyle(.cyan)
+            RinkDiagram(count: count)
+            Text(done ? "Rink marked" : IceMap.steps[min(count, 6)]).font(.headline)
+            Text(hint ?? (done ? "Check the pins. Aim back at center ice." : count < 4 ? "Tap where the boards meet the ice." : count == 4 ? "Tap the center dot." : "Tap the middle of the goal line."))
+                .foregroundStyle(hint == nil ? Color.white : Color.yellow).font(.caption)
+            Button("Cancel", action: cancel).frame(minHeight: 44)
+        }.multilineTextAlignment(.center).frame(width: 114)
+    }
+    private var imageArea: some View {
+        let height = window * 9 / 16
+        return ZStack {
+            Color.clear
+            TimelineView(.periodic(from: .now, by: 0.12)) { _ in
+                let pins = ice.projected()
+                ZStack {
+                    Color.clear
+                    if pins.count >= 4 {
+                        Path { path in
+                            for i in 0..<4 {
+                                if let a = pins[i], let b = pins[(i+1)%4] {
+                                    path.move(to: CGPoint(x:a.x * window, y:a.y * height))
+                                    path.addLine(to: CGPoint(x:b.x * window, y:b.y * height))
+                                }
+                            }
+                        }.stroke(.mint, style: StrokeStyle(lineWidth: 2, dash: [6,4]))
+                    }
+                    ForEach(pins.indices, id: \.self) { i in
+                        if let p = pins[i] {
+                            Text("\(i + 1)").font(.caption.bold()).foregroundStyle(.black)
+                                .frame(width: 22, height: 22).background(.mint, in: Circle())
+                                .position(x:p.x * window, y:p.y * height)
+                        }
+                    }
+                }
+            }
+            Image(systemName: "scope").font(.title).foregroundStyle(.yellow).shadow(radius: 2)
+        }
+        .frame(width: window, height: height).clipped().contentShape(Rectangle())
+        .onTapGesture { p in mark(CGPoint(x:p.x/window, y:1-p.y/height)) }
+        .overlay(Rectangle().stroke(Color.white.opacity(0.5)).allowsHitTesting(false))
+    }
+    private var tools: some View {
+        VStack(spacing: 8) {
+            if dock.isConnected {
+                Text("Aim MOGO").font(.caption)
+                HStack(spacing: 4) { arrow("left",-1,0); arrow("right",1,0) }
+                HStack(spacing: 4) { arrow("up",0,1); arrow("down",0,-1) }
+            }
+            Button {
+                if done { ice.finishSetup(); mapping = false }
+                else { mark(CGPoint(x:0.5,y:0.5)) }
+            } label: {
+                Text(done ? "Use rink" : "Mark crosshair").font(.subheadline.bold())
+                    .multilineTextAlignment(.center).frame(width: 106, height: 52)
+                    .foregroundStyle(.black).background(done ? Color.mint : Color.yellow, in: RoundedRectangle(cornerRadius: 12))
+            }
+            Button { ice.undo(); count = ice.count; hint = nil } label: {
+                Label("Undo", systemImage: "arrow.uturn.backward").frame(minHeight: 44)
+            }.disabled(count == 0)
+        }.frame(width: 114)
+    }
     var body: some View {
         ZStack {
-            Image(systemName: "scope").font(.system(size: 46)).foregroundStyle(.yellow).shadow(radius: 2)
-            VStack {
-                HStack {
-                    Button("Cancel") { ice.reset(); count = 0; mapping = false }
-                    Spacer()
-                    VStack {
-                        Text(wide ? "Aim at " + IceMap.steps[min(count, 6)] : "Turn sideways").bold()
-                        Text(hint ?? "Center the crosshair at ice level • Hold still").font(.caption)
-                    }
-                    Spacer()
-                    Button("Undo") { ice.undo(); count = ice.count; hint = nil }.disabled(count == 0)
-                }.padding(10).background(.black.opacity(0.8))
-                Spacer()
-                HStack {
-                    if dock.isConnected { arrow("left", -1, 0); arrow("up", 0, 1) }
-                    Button("Mark \(min(count+1,7)) of 7") {
-                        hint = ice.mark()
-                        count = ice.count
-                        if count == 7 { mapping = false }
-                    }.disabled(!wide).tint(.blue)
-                    if dock.isConnected { arrow("down", 0, -1); arrow("right", 1, 0) }
-                }.buttonStyle(.borderedProminent).controlSize(.large).padding(8).background(.black.opacity(0.7), in: Capsule())
-            }.padding(10)
+            if wide {
+                HStack(spacing: 0) {
+                    guide
+                    Spacer(minLength: 0)
+                    tools
+                }.padding(.horizontal, 6)
+                imageArea
+            } else {
+                VStack(spacing: 16) {
+                    Image(systemName: "iphone.landscape").font(.largeTitle)
+                    Text("Turn your phone sideways to mark the rink.")
+                    Button("Cancel", action: cancel).buttonStyle(.bordered)
+                }.padding().background(.black.opacity(0.9), in: RoundedRectangle(cornerRadius: 18))
+            }
         }.foregroundStyle(.white)
     }
     private func arrow(_ name: String, _ x: Double, _ y: Double) -> some View {
-        Button { Task { await dock.nudge(x,y) } } label: { Image(systemName: "arrow." + name) }
-            .accessibilityLabel("Aim " + name)
+        Button { Task { await dock.nudge(x,y) } } label: {
+            Image(systemName: "arrow." + name).frame(width: 48, height: 44)
+                .background(Color.white.opacity(0.18), in: RoundedRectangle(cornerRadius: 10))
+        }.accessibilityLabel("Aim " + name)
     }
 }
