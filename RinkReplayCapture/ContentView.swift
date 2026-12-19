@@ -19,6 +19,7 @@ struct ContentView: View {
     @StateObject private var live = LiveGame()
     @State private var showLiveInfo = false
     @State private var mapping = false
+    @AppStorage("rink.areaEnabled") private var areaEnabled = false
     @State private var markCount = 0
     @State private var showAIInfo = false
     @State private var zoomStart: CGFloat = 1
@@ -99,6 +100,13 @@ struct ContentView: View {
                         }
                     )
 
+                if areaEnabled && !mapping && landscape {
+                    TimelineView(.periodic(from: .now, by: 0.12)) { _ in
+                        AreaShade(points: camera.scout.ice.visibleArea(), draft: false)
+                            .frame(width: max(w,h*16/9), height: max(h,w*9/16))
+                            .frame(width: w,height:h).clipped()
+                    }.allowsHitTesting(false)
+                }
                 if mapping {
                     RinkGuide(ice: camera.scout.ice, dock: dock, mapping: $mapping, count: $markCount, wide: landscape, window: window)
                 } else {
@@ -235,7 +243,7 @@ struct ContentView: View {
 
 
     private var remoteTitle: String {
-        live.oneTap ? "Record + broadcast to " + live.channels + " • " + live.mode.rawValue : "Record on iPhone"
+        (areaEnabled ? "Area • " : "") + (live.oneTap ? "Record + broadcast to " + live.channels + " • " + live.mode.rawValue : "Record on iPhone")
     }
     private var heat: String {
         switch ProcessInfo.processInfo.thermalState {
@@ -260,6 +268,9 @@ struct ContentView: View {
         r.mapping = mapping
         r.step = markCount
         if mapping { r.pins = camera.scout.ice.projected() }
+        if mapping && markCount >= 4 || !mapping && areaEnabled {
+            r.area = camera.scout.ice.visibleArea(draft: mapping)
+        }
         r.busy = cameraBusy
         r.landscape = camera.isWide
         r.start = remoteTitle
@@ -297,6 +308,10 @@ struct ContentView: View {
         let ice = camera.scout.ice
         if mapping {
             if value == "cancel" { ice.cancelSetup(); mapping = false }
+            if value == "area" && ice.count == 4 {
+                if ice.saveArea() { mapping = false; remoteNotice = "Recording area on" }
+                else { remoteNotice = "Undo and mark corners in clockwise order" }
+            }
             if value == "undo" { ice.undo() }
             if value == "accept" && ice.count == 7 { ice.finishSetup(); mapping = false }
             let parts = value.split(separator:":")
@@ -322,7 +337,7 @@ struct ContentView: View {
             guard value == "start:" + remoteTitle, !cameraBusy, !live.saving, !camera.configuring,
                   camera.isWide, camera.status == "Camera active" else { return }
             live.issue = nil
-            if live.oneTap { live.start(camera, board: board, dock: dock) } else { camera.startRecording() }
+            if live.oneTap || areaEnabled { live.start(camera, board: board, dock: dock, localOnly: !live.oneTap) } else { camera.startRecording() }
         }
     }
 
@@ -370,7 +385,7 @@ struct ContentView: View {
                     Text(live.summary + "  ■ STOP").padding(8).background(Color.red, in: Capsule())
                 }
             } else {
-                Text(live.oneTap ? "RECORD WILL BROADCAST • " + live.channels : camera.actualQuality)
+                Text(live.oneTap ? "RECORD WILL BROADCAST • " + live.channels : (areaEnabled ? "AREA • " + live.mode.rawValue : camera.actualQuality))
                 .lineLimit(1)
                 .minimumScaleFactor(0.5)
             }
@@ -540,8 +555,8 @@ struct ContentView: View {
     private var recordButton: some View {
         Button {
             if live.combined { live.stop() }
-            else if live.oneTap && !camera.isRecording {
-                live.start(camera, board: board, dock: dock)
+            else if (live.oneTap || areaEnabled) && !camera.isRecording {
+                live.start(camera, board: board, dock: dock, localOnly: !live.oneTap)
             } else { camera.toggleRecording() }
         } label: {
             VStack(spacing: 4) {
@@ -967,6 +982,16 @@ private struct GimbalPanel: View {
                     Button("Apple person tracking") { Task { await dock.setSystemTracking(true) } }
                         .disabled(!dock.isConnected)
                 }
+                Section("Recording area") {
+                    Text("Tap Set up rink, mark four corners clockwise from top left, then tap Save area. Leave headroom. Everything outside is black in movies and streams. The operator preview still sees the full frame.")
+                    if camera.scout.ice.areaRequired {
+                        Button("Turn off area and record full frame", role: .destructive) {
+                            camera.scout.ice.disableArea()
+                            dismiss()
+                        }.disabled(busy)
+                    }
+                    Text("Uses the live video resolution and requires microphone access. Redraw after leaving the app or moving the stand.").font(.footnote)
+                }
                 Section("Rink setup") {
                     Toggle("Puck assist • Experimental", isOn: $dock.puckAssist)
                     Text("Uses small moving dark spots near players to help frame play. Skates and sticks can trigger it.")
@@ -981,7 +1006,7 @@ private struct GimbalPanel: View {
                         }
                     }.disabled(busy || camera.position != .back)
                     if count == 7 {
-                        Button("Clear rink", role: .destructive) { camera.scout.ice.reset(); count = 0 }
+                        Button("Clear rink", role: .destructive) { camera.scout.ice.clearTracking(); count = 0 }
                     }
                     Text("Motion sensors adjust the rink map as you pan and pause puck assist on fast turns. Use the rear camera before recording. Keep the stand in place and the phone level. Remap if alignment drifts. Going to the background clears the map.")
                         .font(.footnote)
@@ -1044,6 +1069,35 @@ struct RinkDiagram: View {
     }
 }
 
+struct AreaShade: View {
+    let points: [CGPoint]
+    let draft: Bool
+    var body: some View {
+        GeometryReader { geo in
+            let size = geo.size
+            let boundary = Path { path in
+                for (index, p) in points.enumerated() {
+                    let v = CGPoint(x:p.x*size.width, y:(1-p.y)*size.height)
+                    if index == 0 { path.move(to:v) } else { path.addLine(to:v) }
+                }
+                if points.count >= 3 { path.closeSubpath() }
+            }
+            ZStack {
+                Path { path in
+                    path.addRect(CGRect(origin:.zero,size:size))
+                    path.addPath(boundary)
+                }.fill(Color.black.opacity(0.68),style:FillStyle(eoFill:true))
+                boundary.fill(Color.mint.opacity(draft ? 0.20 : 0.035))
+                boundary.stroke(Color.mint,lineWidth:2)
+                if points.count < 3 {
+                    Text(draft ? "Check corners" : "Area unavailable • video masked")
+                        .font(.caption.bold()).foregroundStyle(.yellow).padding(6).background(.black)
+                }
+            }
+        }.allowsHitTesting(false)
+    }
+}
+
 private struct RinkGuide: View {
     let ice: IceMap
     @ObservedObject var dock: DockController
@@ -1071,7 +1125,7 @@ private struct RinkGuide: View {
             Text(done ? "REVIEW" : "STEP \(count + 1) OF 7").font(.caption.bold()).foregroundStyle(.cyan)
             RinkDiagram(count: count)
             Text(done ? "Rink marked" : IceMap.steps[min(count, 6)]).font(.headline)
-            Text(hint ?? (done ? "Check the pins. Aim back at center ice." : count < 4 ? "Tap where the boards meet the ice." : count == 4 ? "Tap the center dot." : "Tap the middle of the goal line."))
+            Text(hint ?? (done ? "Check the pins. Aim back at center ice." : count < 4 ? "Area only? Leave headroom. For tracking, tap the ice at the boards." : count == 4 ? "Save area for video only, or tap center ice to continue tracking setup." : "Tap the middle of the goal line."))
                 .foregroundStyle(hint == nil ? Color.white : Color.yellow).font(.caption)
             Button("Cancel", action: cancel).frame(minHeight: 44)
         }.multilineTextAlignment(.center).frame(width: 114)
@@ -1085,6 +1139,7 @@ private struct RinkGuide: View {
                 ZStack {
                     Color.clear
                     if pins.count >= 4 {
+                        AreaShade(points: ice.visibleArea(draft: true), draft: true)
                         Path { path in
                             for i in 0..<4 {
                                 if let a = pins[i], let b = pins[(i+1)%4] {
@@ -1112,7 +1167,7 @@ private struct RinkGuide: View {
     private var tools: some View {
         VStack(spacing: 8) {
             if dock.isConnected {
-                Text("Aim MOGO").font(.caption)
+                if count != 4 { Text("Aim MOGO").font(.caption) }
                 HStack(spacing: 4) { arrow("left",-1,0); arrow("right",1,0) }
                 HStack(spacing: 4) { arrow("up",0,1); arrow("down",0,-1) }
             }
@@ -1123,6 +1178,12 @@ private struct RinkGuide: View {
                 Text(done ? "Use rink" : "Mark crosshair").font(.subheadline.bold())
                     .multilineTextAlignment(.center).frame(width: 106, height: 52)
                     .foregroundStyle(.black).background(done ? Color.mint : Color.yellow, in: RoundedRectangle(cornerRadius: 12))
+            }
+            if count == 4 {
+                Button("Save area") {
+                    if ice.saveArea() { count = ice.count; mapping = false }
+                    else { hint = "Check corners and undo" }
+                }.buttonStyle(.borderedProminent).tint(.teal)
             }
             Button { ice.undo(); count = ice.count; hint = nil } label: {
                 Label("Undo", systemImage: "arrow.uturn.backward").frame(minHeight: 44)

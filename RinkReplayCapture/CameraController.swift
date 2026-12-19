@@ -311,6 +311,7 @@ final class CameraController: NSObject, ObservableObject,
     }
 
     func startRecording() {
+        guard !scout.ice.areaRequired else { return }
         guard !isRecording,
               !isFinalizing,
               status == "Camera active" else { return }
@@ -496,7 +497,7 @@ extension CameraController {
         let session = session, movie = movieOutput, direction = videoDirection
         guard direction == .landscapeLeft || direction == .landscapeRight else { return false }
         let analysis = scoutOutput
-        let width = feed.movie == nil ? feed.mode.width : max(feed.mode.width, resolution == "4K" ? 3840 : resolution == "1080p" ? 1920 : 1280)
+        let width = (feed.area != nil || feed.movie == nil) ? feed.mode.width : max(feed.mode.width, resolution == "4K" ? 3840 : resolution == "1080p" ? 1920 : 1280)
         let fps = feed.mode.fps
         feed.scout = scout
         status = "Connecting"
@@ -563,6 +564,8 @@ final class HockeyFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, 
     var mode = BroadcastMode.standard
     private var reduced = Set<StreamDestination>()
     private var lastLowPTS = -1.0
+    var area: IceMap?
+    private var polygon: [CGPoint] = []
     var movie: GameMovie?
     var scout: PlayerScout?
     let video = AVCaptureVideoDataOutput()
@@ -599,7 +602,29 @@ final class HockeyFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, 
         work.async { self.graphic = image }
     }
 
-    private func compose(_ sample: CMSampleBuffer, width: Int) -> CMSampleBuffer? {
+    // Coordinates are normalized from bottom left. Intersect four half-planes
+    // with the frame before rasterizing, including when corners are offscreen.
+    private func masked(_ image: CIImage, width: Int, height: Int) -> CIImage {
+        let bounds = CGRect(x: 0, y: 0, width: width, height: height)
+        let black = CIImage(color: CIColor.black).cropped(to: bounds)
+        guard polygon.count >= 3,
+              let context = CGContext(data: nil, width: 960, height: 540, bitsPerComponent: 8,
+                bytesPerRow: 960, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)
+        else { return black }
+        context.setFillColor(gray: 0, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: 960, height: 540))
+        context.setFillColor(gray: 1, alpha: 1)
+        context.setShouldAntialias(false)
+        context.addLines(between: polygon.map { CGPoint(x: $0.x*960, y: $0.y*540) })
+        context.closePath()
+        context.fillPath()
+        guard let mask = context.makeImage() else { return black }
+        let scaled = CIImage(cgImage: mask).transformed(by: CGAffineTransform(scaleX: CGFloat(width)/960, y: CGFloat(height)/540))
+        return image.applyingFilter("CIBlendWithMask", parameters: [
+            kCIInputBackgroundImageKey: black, kCIInputMaskImageKey: scaled
+        ]).cropped(to: bounds)
+    }
+    private func compose(_ sample: CMSampleBuffer, width: Int, local: Bool = false) -> CMSampleBuffer? {
         guard let source = sample.imageBuffer else { return nil }
         let height = width * 9 / 16
         var pool = pools[width]
@@ -618,7 +643,8 @@ final class HockeyFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, 
             let dest else { return nil }
         let scale = CGFloat(width) / CGFloat(CVPixelBufferGetWidth(source))
         var image = CIImage(cvPixelBuffer: source).transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-        if let graphic {
+        if area != nil { image = masked(image, width: width, height: height) }
+        if !local, let graphic {
             let factor = CGFloat(width) / CGFloat(graphic.width)
             let layer = CIImage(cgImage: graphic).transformed(by: CGAffineTransform(scaleX: factor, y: factor))
                 .transformed(by: CGAffineTransform(translationX: 0, y: CGFloat(height) - factor * CGFloat(graphic.height)))
@@ -636,7 +662,14 @@ final class HockeyFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, 
     }
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sample: CMSampleBuffer, from connection: AVCaptureConnection) {
-        movie?.push(sample, video: output === video)
+        if output === video, let area {
+            polygon = area.visibleArea()
+            if let movie, let maskedFrame = compose(sample, width: mode.width, local: true) {
+                movie.push(maskedFrame, video: true)
+            }
+        } else {
+            movie?.push(sample, video: output === video)
+        }
         if output === video { scout?.submit(sample, rotated: true) }
         guard !targets.isEmpty else { return }
         if output === video {
@@ -726,7 +759,7 @@ final class LiveGame: ObservableObject {
         let remote: String = StreamDestination.allCases.compactMap { service in
             state[service].map { "\(service == .twitch ? "TW" : "YT") \($0)" }
         }.joined(separator: " · ")
-        return combined ? local + " • " + remote : remote
+        return combined ? (remote.isEmpty ? local : local + " • " + remote) : remote
     }
 
     func draw(_ b: ScoreboardController) {
@@ -746,14 +779,20 @@ final class LiveGame: ObservableObject {
         feed.overlay(renderer.cgImage)
     }
 
-    func start(_ camera: CameraController, board: ScoreboardController, dock: DockController? = nil) {
-        guard !saving, !active, !selected.isEmpty else { return }
+    func start(_ camera: CameraController, board: ScoreboardController, dock: DockController? = nil, localOnly: Bool = false) {
+        let destinations: Set<StreamDestination> = localOnly ? [] : selected
+        guard !saving, !active, !destinations.isEmpty || (localOnly && dock != nil) else { return }
+        let area = camera.scout.ice
+        if area.areaRequired && (camera.position != .back || !camera.isWide || area.visibleArea().count < 3) {
+            issue = "Recording area unavailable. Face the rink in landscape, redraw the area or turn it off in Gimbal."
+            return
+        }
         guard camera.audioEnabled, AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
             issue = "Enable Record audio in Settings and allow microphone access first."
             return
         }
-        let ready = selected.filter { (try? $0.hasKey()) == true }
-        guard dock != nil || ready.count == selected.count else {
+        let ready = destinations.filter { (try? $0.hasKey()) == true }
+        guard dock != nil || ready.count == destinations.count else {
             issue = "Save a key for every selected destination first."
             return
         }
@@ -763,6 +802,7 @@ final class LiveGame: ObservableObject {
         }
         let source = HockeyFeed()
         source.mode = mode
+        if area.areaRequired { source.area = area }
         reduced.removeAll()
         economy.removeAll()
         let token = UUID()
@@ -787,7 +827,7 @@ final class LiveGame: ObservableObject {
         self.feed = source
         active = true
         issue = nil
-        state = Dictionary(uniqueKeysWithValues: selected.map { ($0, "Starting") })
+        state = Dictionary(uniqueKeysWithValues: destinations.map { ($0, "Starting") })
         draw(board)
         jobs.append(Task {
             guard token == generation, !Task.isCancelled else { return }
@@ -811,17 +851,17 @@ final class LiveGame: ObservableObject {
                     return
                 }
                 if dock.isConnected {
-                    if dock.armNext && !dock.follows {
+                    if !localOnly && dock.armNext && !dock.follows {
                         jobs.append(Task {
                             guard self.generation == token, dock.armNext else { return }
                             await dock.follow(camera)
                         })
                     }
-                } else {
+                } else if !localOnly {
                     issue = "Recording started without tracking. Connect MOGO and choose Follow to add tracking."
                 }
             }
-            for service in selected where !ready.contains(service) { state[service] = "No key" }
+            for service in destinations where !ready.contains(service) { state[service] = "No key" }
             for service in ready {
                 jobs.append(Task { await self.send(service, feed: source, token: token) })
             }
@@ -1022,6 +1062,7 @@ final class PlayerScout: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
         lock.unlock()
         let rink = ice.view()
         let calibrated = ice.count == 7
+        let zone = ice.trackingPlanes()
         worker.async { [self] in
             defer { lock.withLock { busy = false } }
             if !calibrated || rink == nil { Task { @MainActor in action(nil, -3, "") }; return }
@@ -1049,6 +1090,10 @@ final class PlayerScout: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
                 let dx = rect.width * 0.20
                 guard surface.playable(CGPoint(x: foot.x - dx, y: foot.y)),
                       surface.playable(CGPoint(x: foot.x + dx, y: foot.y)) else { continue }
+                if let zone {
+                    let ray = surface.ray(foot)
+                    guard zone.count == 4, zone.allSatisfy({ simd_dot($0,ray) > 0 }) else { continue }
+                }
                 feet.append(foot)
             }
             let rays = feet.map { surface.ray($0) }
@@ -1256,14 +1301,83 @@ final class IceMap: @unchecked Sendable {
     private let lock = NSLock()
     private var marks: [Ray] = []
     private var backup: [Ray] = []
+    private var region: [Ray] = []
+    var areaRequired: Bool { UserDefaults.standard.bool(forKey: "rink.areaEnabled") }
+    func disableArea() {
+        lock.withLock { region = [] }
+        UserDefaults.standard.set(false, forKey: "rink.areaEnabled")
+        if count == 0 && !areaRequired { motion.stopDeviceMotionUpdates() }
+    }
+    private func planes(_ points: [Ray]) -> [Ray] {
+        guard points.count == 4 else { return [] }
+        let center = points.reduce(Ray.zero, +)
+        guard simd_length(center) > 1 else { return [] }
+        var result: [Ray] = []
+        for i in 0..<4 {
+            let cross = simd_cross(points[i],points[(i+1)%4])
+            guard simd_length(cross) > 0.01 else { return [] }
+            let normal = simd_normalize(cross) * (simd_dot(cross, center) > 0 ? 1.0 : -1.0)
+            guard simd_dot(normal,points[(i+2)%4]) > 0.01,
+                  simd_dot(normal,points[(i+3)%4]) > 0.01 else { return [] }
+            result.append(normal)
+        }
+        return result
+    }
+    fileprivate func trackingPlanes() -> [Ray]? {
+        areaRequired ? planes(lock.withLock { region }) : nil
+    }
+    func saveArea() -> Bool {
+        let ok = lock.withLock {
+            guard marks.count == 4, planes(marks).count == 4 else { return false }
+            region = marks
+            marks = backup
+            backup = []
+            return true
+        }
+        if ok { UserDefaults.standard.set(true, forKey: "rink.areaEnabled") }
+        return ok
+    }
+    func visibleArea(draft: Bool = false) -> [CGPoint] {
+        guard let v = view(), v.rate < 0.45, abs(v.right.z) < 0.35,
+              let sample = motion.deviceMotion, abs(sample.timestamp - ProcessInfo.processInfo.systemUptime) < 0.16
+        else { return [] }
+        let edges = planes(draft ? Array(v.marks.prefix(4)) : lock.withLock { region })
+        guard edges.count == 4 else { return [] }
+        var poly = [CGPoint.zero, CGPoint(x:1,y:0), CGPoint(x:1,y:1), CGPoint(x:0,y:1)]
+        for edge in edges {
+            func side(_ p: CGPoint) -> Double {
+                let x = (Double(p.x)-0.5)*2*v.focal
+                let y = (Double(p.y)-0.5)*1.125*v.focal
+                return simd_dot(edge, v.forward + v.right*x + v.up*y)
+            }
+            guard var prev = poly.last else { return [] }
+            var next: [CGPoint] = []
+            for point in poly {
+                let a = side(prev), b = side(point)
+                guard a.isFinite, b.isFinite else { return [] }
+                if (a >= 0) != (b >= 0) {
+                    let t = CGFloat(a / (a-b))
+                    next.append(CGPoint(x:prev.x + t*(point.x-prev.x), y:prev.y + t*(point.y-prev.y)))
+                }
+                if b >= 0 { next.append(point) }
+                prev = point
+            }
+            poly = next
+        }
+        return poly
+    }
     private var focal = 0.65
     static let steps = ["Far left boards", "Far right boards", "Near right boards", "Near left boards", "Center ice", "Left goal", "Right goal"]
     func lens(_ device: AVCaptureDevice) {
         let f = tan(Double(device.activeFormat.videoFieldOfView) * .pi / 360) / Double(device.videoZoomFactor)
         lock.withLock { focal = f }
     }
-    func reset() {
+    func clearTracking() {
         lock.withLock { marks.removeAll(); backup.removeAll() }
+        if !areaRequired { motion.stopDeviceMotionUpdates() }
+    }
+    func reset() {
+        lock.withLock { marks.removeAll(); backup.removeAll(); region.removeAll() }
         motion.stopDeviceMotionUpdates()
     }
     func begin() {
@@ -1310,7 +1424,7 @@ final class IceMap: @unchecked Sendable {
     }
     func cancelSetup() {
         lock.withLock { marks = backup; backup.removeAll() }
-        if count == 0 { motion.stopDeviceMotionUpdates() }
+        if count == 0 && !areaRequired { motion.stopDeviceMotionUpdates() }
     }
     func finishSetup() { lock.withLock { backup.removeAll() } }
     func projected() -> [CGPoint?] {

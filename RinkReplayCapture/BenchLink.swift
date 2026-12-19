@@ -8,6 +8,7 @@ struct GameReport: Codable {
     var home = "", away = "", period = "", clock = "", stream = "", dock = "", disk = "", battery = "", heat = "", message = "", start = ""
     var running = false, busy = false, mapping = false, follow = false, recording = false, connected = false, landscape = false
     var step = 0
+    var area: [CGPoint]?
     var pins: [CGPoint?] = []
     var stamp = UUID()
 }
@@ -285,6 +286,7 @@ struct TabletHome: View {
                         if let frame = link.preview {
                             Image(uiImage: frame).resizable().scaledToFit().frame(width: box.size.width, height: box.size.height)
                         }
+                        if let area = info.area { AreaShade(points: area, draft: info.mapping) }
                         if info.mapping {
                             ForEach(info.pins.indices, id: \.self) { i in
                                 if let p = info.pins[i] {
@@ -312,6 +314,8 @@ struct TabletHome: View {
                 RinkDiagram(count: info.step)
                 Text(info.step < 7 ? "Tap " + IceMap.steps[info.step] + " on preview" : "Check pins and return to center ice").bold()
                 HStack { key("Undo","undo"); key("Cancel","cancel") }
+                if info.step == 4 { key("Save recording area","area") }
+                if info.step < 4 { Text("For a recording area, leave headroom and save after four corners.").font(.caption) }
                 if info.step == 7 { key("Use rink","accept") }
             } else {
                 Button { confirm = info.busy ? "Stop capture?" : info.start } label: {
