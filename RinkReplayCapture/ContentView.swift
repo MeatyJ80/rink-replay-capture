@@ -146,7 +146,7 @@ struct ContentView: View {
                 StreamingSettings(live: live, camera: camera, board: board)
                     .toolbar {
                         ToolbarItem(placement: .confirmationAction) {
-                            Button("Done") { showLiveInfo = false }
+                            Button("Close") { showLiveInfo = false }
                         }
                     }
             }
@@ -693,6 +693,14 @@ private struct StreamingSettings: View {
     private var destinations: String {
         StreamDestination.allCases.filter { live.selected.contains($0) }.map(\.rawValue).joined(separator: " and ")
     }
+    private var blockedReason: String? {
+        if camera.isRecording { return "Stop local recording before going live." }
+        if camera.isFinalizing { return "Finishing your recording…" }
+        if camera.configuring { return "Getting the camera ready…" }
+        if live.selected.isEmpty { return "Choose Twitch or YouTube above to enable Go Live." }
+        return nil
+    }
+
     var body: some View {
         Form {
             Section("Destinations") {
@@ -705,13 +713,30 @@ private struct StreamingSettings: View {
                     Text(live.summary)
                     Button("Stop broadcast", role: .destructive) { live.stop() }
                 } else {
-                    Text("Landscape • 720p at 30 fps • Microphone on. Hold the phone sideways before starting. Local recording is unavailable during streaming. Keep this app open.")
-                        .font(.footnote)
+                    Button {
+                        confirm = true
+                    } label: {
+                        Label(live.selected.isEmpty ? "Go Live" : "Go Live on \\(destinations)", systemImage: "dot.radiowaves.left.and.right")
+                            .font(.headline.bold())
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 8)
+                            .frame(maxWidth: .infinity, minHeight: 56)
+                            .foregroundStyle(.white)
+                            .background(blockedReason == nil ? Color(red: 0.0, green: 0.48, blue: 0.23) : Color.gray, in: RoundedRectangle(cornerRadius: 14))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(blockedReason != nil)
+                    if let reason = blockedReason {
+                        Text(reason).font(.subheadline)
+                    } else if let issue = live.issue {
+                        Text(issue).foregroundStyle(.orange)
+                    } else {
+                        Text("Hold your phone sideways and tap Go Live above. Record only saves video to your phone.")
+                            .font(.subheadline)
+                    }
                     Toggle("Show scoreboard on stream", isOn: $board.showScoreboard)
-                    Button("Go Live") { confirm = true }
-                        .disabled(live.selected.isEmpty || camera.isRecording || camera.isFinalizing || camera.configuring)
-                    if camera.isRecording { Text("Stop recording first.") }
-                    if let issue = live.issue { Text(issue).foregroundStyle(.orange) }
+                    Text("720p at 30 fps • Microphone required. Keep the app open while streaming.")
+                        .font(.footnote)
                 }
             }
             .confirmationDialog("Broadcast camera and microphone to \(destinations)?", isPresented: $confirm, titleVisibility: .visible) {
