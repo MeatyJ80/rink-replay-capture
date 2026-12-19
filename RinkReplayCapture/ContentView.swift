@@ -231,7 +231,7 @@ struct ContentView: View {
                     Text(live.summary + "  ■ STOP").padding(8).background(Color.red, in: Capsule())
                 }
             } else {
-                Text(camera.actualQuality)
+                Text(live.oneTap ? "RECORD WILL BROADCAST • " + live.channels : camera.actualQuality)
                 .lineLimit(1)
                 .minimumScaleFactor(0.5)
             }
@@ -379,7 +379,10 @@ struct ContentView: View {
 
     private var recordButton: some View {
         Button {
-            camera.toggleRecording()
+            if live.combined { live.stop() }
+            else if live.oneTap && !camera.isRecording {
+                live.start(camera, board: board, dock: dock)
+            } else { camera.toggleRecording() }
         } label: {
             VStack(spacing: 4) {
                 ZStack {
@@ -388,12 +391,12 @@ struct ContentView: View {
                         .frame(width: 64, height: 64)
 
                     RoundedRectangle(
-                        cornerRadius: camera.isRecording ? 6 : 28
+                        cornerRadius: (live.combined || camera.isRecording) ? 6 : 28
                     )
                     .fill(Color.red)
                     .frame(
-                        width: camera.isRecording ? 28 : 52,
-                        height: camera.isRecording ? 28 : 52
+                        width: (live.combined || camera.isRecording) ? 28 : 52,
+                        height: (live.combined || camera.isRecording) ? 28 : 52
                     )
                 }
 
@@ -402,7 +405,7 @@ struct ContentView: View {
                         ? "Saving"
                         : camera.isRecording
                             ? "Stop"
-                            : "Record"
+                            : live.recordTitle
                 )
                 .font(.caption2.bold())
                 .foregroundStyle(.white)
@@ -410,8 +413,8 @@ struct ContentView: View {
         }
         .buttonStyle(.plain)
         .disabled(
-            live.active || camera.isFinalizing ||
-            (!camera.isRecording &&
+            (live.active && !live.combined) || live.saving || camera.isFinalizing ||
+            (!live.combined && !camera.isRecording &&
              camera.status != "Camera active")
         )
     }
@@ -487,7 +490,7 @@ struct ContentView: View {
                         isOn: $board.showScoreboard
                     )
 
-                    Text("Embedded video graphics are not active yet.")
+                    Text("Scoreboard graphics appear on the stream. The local video stays clean.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -637,6 +640,7 @@ private struct StreamingSettings: View {
         StreamDestination.allCases.filter { live.selected.contains($0) }.map(\.rawValue).joined(separator: " and ")
     }
     private var blockedReason: String? {
+        if live.saving { return "Saving game…" }
         if camera.isRecording { return "Stop local recording before going live." }
         if camera.isFinalizing { return "Finishing your recording…" }
         if camera.configuring { return "Getting the camera ready…" }
@@ -654,8 +658,15 @@ private struct StreamingSettings: View {
                 }
                 if live.active {
                     Text(live.summary)
-                    Button("Stop broadcast", role: .destructive) { live.stop() }
+                    Button(live.combined ? "Stop all" : "Stop broadcast", role: .destructive) { live.stop() }
                 } else {
+                    Toggle("Record + Live + Follow", isOn: $live.oneTap)
+                        .disabled(live.selected.isEmpty || camera.isRecording || live.saving)
+                    if live.oneTap {
+                        Text("Record will immediately broadcast camera and microphone to \\(destinations), save a local movie at 30 fps and follow players if MOGO is connected. This setting stays on. Close this screen and tap Record in landscape.")
+                            .font(.subheadline.bold()).foregroundStyle(.orange)
+                    }
+                    if !live.oneTap {
                     Button {
                         confirm = true
                     } label: {
@@ -669,11 +680,12 @@ private struct StreamingSettings: View {
                     }
                     .buttonStyle(.plain)
                     .disabled(blockedReason != nil)
+                    }
                     if let reason = blockedReason {
                         Text(reason).font(.subheadline)
                     } else if let issue = live.issue {
                         Text(issue).foregroundStyle(.orange)
-                    } else {
+                    } else if !live.oneTap {
                         Text("Hold your phone sideways and tap Go Live above. Record only saves video to your phone.")
                             .font(.subheadline)
                     }

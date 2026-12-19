@@ -478,6 +478,7 @@ extension CameraController {
         let session = session, movie = movieOutput, direction = videoDirection
         guard direction == .landscapeLeft || direction == .landscapeRight else { return false }
         let analysis = scoutOutput
+        let width = feed.movie == nil ? 1280 : (resolution == "4K" ? 3840 : resolution == "1080p" ? 1920 : 1280)
         feed.scout = scout
         status = "Connecting"
         let ok = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
@@ -489,7 +490,7 @@ extension CameraController {
                     session.inputs.contains(where: { ($0 as? AVCaptureDeviceInput)?.device.hasMediaType(.audio) == true }),
                     let format = device.formats.first(where: { f in
                         let size = CMVideoFormatDescriptionGetDimensions(f.formatDescription)
-                        return size.width == 1280 && size.height == 720 &&
+                        return Int(size.width) == width && Int(size.height) == width * 9 / 16 &&
                             f.videoSupportedFrameRateRanges.contains { $0.minFrameRate <= 30 && $0.maxFrameRate >= 30 }
                     }) else { cont.resume(returning: false); return }
                 if session.outputs.contains(where: { $0 === analysis }) { session.removeOutput(analysis) }
@@ -508,7 +509,10 @@ extension CameraController {
                 guard let link = feed.video.connection(with: .video), link.isVideoOrientationSupported
                     else { cont.resume(returning: false); return }
                 link.videoOrientation = direction
-                feed.video.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+                let formats = feed.video.availableVideoPixelFormatTypes
+                let pixel = [kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, kCVPixelFormatType_32BGRA].first { formats.contains($0) }
+                guard let pixel else { cont.resume(returning: false); return }
+                feed.video.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: pixel]
                 feed.video.alwaysDiscardsLateVideoFrames = true
                 feed.video.setSampleBufferDelegate(feed, queue: feed.work)
                 feed.audio.setSampleBufferDelegate(feed, queue: feed.work)
@@ -535,6 +539,7 @@ extension CameraController {
 }
 
 final class HockeyFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureAudioDataOutputSampleBufferDelegate, @unchecked Sendable {
+    var movie: GameMovie?
     var scout: PlayerScout?
     let video = AVCaptureVideoDataOutput()
     let audio = AVCaptureAudioDataOutput()
@@ -562,7 +567,6 @@ final class HockeyFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, 
     }
 
     private func compose(_ sample: CMSampleBuffer) -> CMSampleBuffer? {
-        guard let graphic else { return sample }
         guard let source = sample.imageBuffer else { return nil }
         if pool == nil {
             let props: [String: Any] = [
@@ -576,8 +580,13 @@ final class HockeyFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, 
         guard let pool, CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(nil, pool,
             [kCVPixelBufferPoolAllocationThresholdKey as String: 12] as CFDictionary, &dest) == 0,
             let dest else { return nil }
-        let layer = CIImage(cgImage: graphic).transformed(by: CGAffineTransform(translationX: 0, y: 720 - CGFloat(graphic.height)))
-        ci.render(layer.composited(over: CIImage(cvPixelBuffer: source)), to: dest)
+        let scale = 1280.0 / CGFloat(CVPixelBufferGetWidth(source))
+        var image = CIImage(cvPixelBuffer: source).transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        if let graphic {
+            let layer = CIImage(cgImage: graphic).transformed(by: CGAffineTransform(translationX: 0, y: 720 - CGFloat(graphic.height)))
+            image = layer.composited(over: image)
+        }
+        ci.render(image, to: dest)
         var desc: CMVideoFormatDescription?
         CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: dest, formatDescriptionOut: &desc)
         guard let desc else { return nil }
@@ -589,6 +598,7 @@ final class HockeyFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, 
     }
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sample: CMSampleBuffer, from connection: AVCaptureConnection) {
+        movie?.push(sample, video: output === video)
         if output === video { scout?.submit(sample, rotated: true) }
         guard !targets.isEmpty, slots.wait(timeout: .now()) == .success else { return }
         let streams = Array(targets.values)
@@ -621,7 +631,33 @@ final class HockeyFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, 
 
 @MainActor
 final class LiveGame: ObservableObject {
-    @Published var selected = Set<StreamDestination>()
+    @Published var selected = Set<StreamDestination>() {
+        didSet {
+            if selected.isEmpty { oneTap = false }
+            UserDefaults.standard.set(selected.map(\.rawValue), forKey: "game.destinations")
+        }
+    }
+    @Published var oneTap = false {
+        didSet { UserDefaults.standard.set(oneTap, forKey: "game.armed") }
+    }
+    @Published private(set) var combined = false
+    @Published private(set) var saving = false
+    @Published private(set) var local = ""
+    private weak var gameDock: DockController?
+    init() {
+        let names = UserDefaults.standard.stringArray(forKey: "game.destinations") ?? []
+        selected = Set(names.compactMap { StreamDestination(rawValue: $0) })
+        oneTap = !selected.isEmpty && UserDefaults.standard.bool(forKey: "game.armed")
+    }
+    var channels: String {
+        StreamDestination.allCases.filter { selected.contains($0) }.map(\.rawValue).joined(separator: " + ")
+    }
+    var recordTitle: String {
+        if combined { return "Stop all" }
+        if saving { return "Saving…" }
+        if !oneTap { return "Record" }
+        return "Record + " + StreamDestination.allCases.filter { selected.contains($0) }.map { $0 == .twitch ? "TW" : "YT" }.joined(separator: "+")
+    }
     @Published private(set) var state = [StreamDestination: String]()
     @Published private(set) var active = false
     @Published var issue: String?
@@ -630,9 +666,10 @@ final class LiveGame: ObservableObject {
     private var generation = UUID()
     private weak var camera: CameraController?
     var summary: String {
-        StreamDestination.allCases.compactMap { service in
+        let remote: String = StreamDestination.allCases.compactMap { service in
             state[service].map { "\(service == .twitch ? "TW" : "YT") \($0)" }
         }.joined(separator: " · ")
+        return combined ? local + " • " + remote : remote
     }
 
     func draw(_ b: ScoreboardController) {
@@ -652,8 +689,8 @@ final class LiveGame: ObservableObject {
         feed.overlay(renderer.cgImage)
     }
 
-    func start(_ camera: CameraController, board: ScoreboardController) {
-        guard !active, !selected.isEmpty else { return }
+    func start(_ camera: CameraController, board: ScoreboardController, dock: DockController? = nil) {
+        guard !saving, !active, !selected.isEmpty else { return }
         guard camera.audioEnabled, AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
             issue = "Enable Record audio in Settings and allow microphone access first."
             return
@@ -662,9 +699,29 @@ final class LiveGame: ObservableObject {
             issue = "Save a key for every selected destination first."
             return
         }
+        if dock != nil && camera.position != .back {
+            issue = "Switch to the rear camera for Record + Live."
+            return
+        }
         let source = HockeyFeed()
         let token = UUID()
         generation = token
+        combined = dock != nil
+        gameDock = dock
+        if dock != nil {
+            local = "Starting"
+            let movie = GameMovie()
+            source.movie = movie
+            movie.progress = { [weak self] seconds, size in
+                guard let self, self.generation == token else { return }
+                self.local = String(format: "REC %@ %02d:%02d", size, seconds / 60, seconds % 60)
+            }
+            movie.failure = { [weak self] in
+                guard let self, self.generation == token else { return }
+                self.stop()
+                self.issue = "Local recording failed. Check free storage and try 1080p."
+            }
+        }
         self.camera = camera
         self.feed = source
         active = true
@@ -676,8 +733,26 @@ final class LiveGame: ObservableObject {
             guard token == generation else { return }
             guard ok else {
                 stop()
-                issue = "Start in landscape with the camera ready and microphone enabled. This mode requires 720p at 30 fps."
+                issue = "Start in landscape with the camera ready and microphone enabled. Check microphone access or try 1080p for Record + Live."
                 return
+            }
+            if let dock {
+                for _ in 0..<60 {
+                    guard token == generation else { return }
+                    if local.hasPrefix("REC") { break }
+                    try? await Task.sleep(for: .milliseconds(100))
+                }
+                guard token == generation else { return }
+                guard local.hasPrefix("REC") else {
+                    stop()
+                    issue = "No video arrived. Try 1080p in landscape."
+                    return
+                }
+                if dock.isConnected {
+                    jobs.append(Task { guard self.generation == token else { return }; await dock.follow(camera) })
+                } else {
+                    issue = "Recording started without tracking. Connect MOGO and choose Follow to add tracking."
+                }
             }
             for service in selected {
                 jobs.append(Task { await self.send(service, feed: source, token: token) })
@@ -730,6 +805,10 @@ final class LiveGame: ObservableObject {
         if token == generation {
             state[service] = "Failed"
             if state.values.allSatisfy({ $0 == "Failed" }) {
+                if combined {
+                    issue = "Streaming failed. Local recording continues. Check your channel and upload connection."
+                    return
+                }
                 stop()
                 issue = "Broadcast stopped. Check your keys, channel permissions, microphone and upload connection."
             }
@@ -747,6 +826,23 @@ final class LiveGame: ObservableObject {
         jobs.removeAll()
         if let feed {
             for service in StreamDestination.allCases { feed.route(service, nil) }
+            if let movie = feed.movie, let camera {
+                saving = true
+                let taskID = UIApplication.shared.beginBackgroundTask(expirationHandler: nil)
+                feed.work.async { [self] in
+                    movie.finish { [self] url, audio in
+                        saving = false
+                        if let url {
+                            camera.lastRecording = url
+                            if !audio { issue = "Saved video without audio. Check microphone access." }
+                        } else if issue == nil { issue = "Movie could not be saved. Check storage." }
+                        if taskID != .invalid { UIApplication.shared.endBackgroundTask(taskID) }
+                    }
+                }
+            }
+            if let dock = gameDock { Task { await dock.halt() } }
+            gameDock = nil
+            combined = false
             camera?.restoreMovie(feed, background: background)
         }
         feed = nil
@@ -829,6 +925,87 @@ final class PlayerScout: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
                 }
             }
             Task { @MainActor [bestPoint, bestCount] in action(bestPoint, bestCount) }
+        }
+    }
+}
+
+// Called only on HockeyFeed.work. Local frames never wait for the network.
+final class GameMovie: @unchecked Sendable {
+    private var writer: AVAssetWriter?
+    private var picture: AVAssetWriterInput?
+    private var sound: AVAssetWriterInput?
+    private var first: CMTime?
+    private var ended = false
+    private var lastSecond = -1
+    private var hasAudio = false
+    var progress: (@MainActor @Sendable (Int, String) -> Void)?
+    var failure: (@MainActor @Sendable () -> Void)?
+
+    private func fail() {
+        guard !ended else { return }
+        ended = true
+        Task { @MainActor in self.failure?() }
+    }
+
+    func push(_ sample: CMSampleBuffer, video: Bool) {
+        guard !ended else { return }
+        let pts = sample.presentationTimeStamp
+        if video && writer == nil {
+            guard let image = sample.imageBuffer else { return }
+            let width = CVPixelBufferGetWidth(image)
+            let height = CVPixelBufferGetHeight(image)
+            do {
+                let url = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                    .appendingPathComponent("Hockey_\(UUID().uuidString).mov")
+                let file = try AVAssetWriter(outputURL: url, fileType: .mov)
+                file.movieFragmentInterval = CMTime(seconds: 5, preferredTimescale: 600)
+                let v = AVAssetWriterInput(mediaType: .video, outputSettings: [
+                    AVVideoCodecKey: AVVideoCodecType.hevc, AVVideoWidthKey: width, AVVideoHeightKey: height,
+                    AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: width >= 3840 ? 32000000 : 9000000]
+                ])
+                let a = AVAssetWriterInput(mediaType: .audio, outputSettings: [
+                    AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 48000,
+                    AVNumberOfChannelsKey: 1, AVEncoderBitRateKey: 96000
+                ])
+                v.expectsMediaDataInRealTime = true
+                a.expectsMediaDataInRealTime = true
+                guard file.canAdd(v) else { fail(); return }
+                file.add(v)
+                guard file.canAdd(a) else { fail(); return }
+                file.add(a)
+                guard file.startWriting() else { fail(); return }
+                file.startSession(atSourceTime: pts)
+                writer = file
+                first = pts
+                picture = v
+                sound = a
+            } catch { fail(); return }
+        }
+        guard let writer, let first, pts >= first, let input = (video ? picture : sound) else { return }
+        guard writer.status == .writing else { fail(); return }
+        guard input.isReadyForMoreMediaData else { return }
+        guard input.append(sample) else { fail(); return }
+        if !video { hasAudio = true; return }
+        let second = Int(CMTimeSubtract(pts, first).seconds)
+        if second != lastSecond, let image = sample.imageBuffer {
+            lastSecond = second
+            let size = CVPixelBufferGetHeight(image)
+            let label = size == 2160 ? "4K" : "\(size)p"
+            Task { @MainActor in self.progress?(second, label) }
+        }
+    }
+    func finish(_ done: @escaping @MainActor @Sendable (URL?, Bool) -> Void) {
+        ended = true
+        guard let writer, writer.status == .writing, lastSecond >= 0 else {
+            Task { @MainActor in done(nil, false) }
+            return
+        }
+        picture?.markAsFinished()
+        sound?.markAsFinished()
+        let audio = hasAudio
+        writer.finishWriting {
+            let url = writer.status == .completed ? writer.outputURL : nil
+            Task { @MainActor in done(url, audio) }
         }
     }
 }
