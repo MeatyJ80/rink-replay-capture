@@ -178,8 +178,10 @@ struct ContentView: View {
                 UIApplication.shared.isIdleTimerDisabled = true
 
                 Task {
-                    if !live.active { await camera.start() }
-                    dock.startMonitoring()
+                    if !live.active && !camera.isRecording && !dock.follows && camera.status != "Camera active" {
+                        await camera.start()
+                    }
+                    if !dock.isConnected && !dock.follows { dock.startMonitoring() }
                 }
             } else if phase == .background {
                 UIApplication.shared.isIdleTimerDisabled = false
@@ -672,14 +674,14 @@ private struct StreamingSettings: View {
                     Toggle("Record + Live + Follow", isOn: $live.oneTap)
                         .disabled(live.selected.isEmpty || camera.isRecording || live.saving)
                     if live.oneTap {
-                        Text("Record will immediately broadcast camera and microphone to \\(destinations), save a local movie at 30 fps and follow players if MOGO is connected. This setting stays on. Close this screen and tap Record in landscape.")
+                        Text("Record starts a 30 fps movie, follows players with MOGO and broadcasts immediately to \(destinations) where a key is saved. Missing keys are skipped. This setting stays on. Close this screen and tap Record in landscape.")
                             .font(.subheadline.bold()).foregroundStyle(.orange)
                     }
                     if !live.oneTap {
                     Button {
                         confirm = true
                     } label: {
-                        Label(live.selected.isEmpty ? "Go Live" : "Go Live on \\(destinations)", systemImage: "dot.radiowaves.left.and.right")
+                        Label(live.selected.isEmpty ? "Go Live" : "Go Live on \(destinations)", systemImage: "dot.radiowaves.left.and.right")
                             .font(.headline.bold())
                             .multilineTextAlignment(.center)
                             .padding(.horizontal, 8)
@@ -829,7 +831,7 @@ private struct GimbalPanel: View {
                 }
                 Section("Player tracking") {
                     Slider(value: $dock.sensitivity, in: 0.4...1.8, step: 0.1) { Text("Sensitivity") }
-                    Text("Sensitivity \\(Int((dock.sensitivity * 100).rounded()))%")
+                    Text("Sensitivity \(Int((dock.sensitivity * 100).rounded()))%")
                     Toggle("Follow vertically", isOn: $dock.followTilt)
                     Toggle("Reverse pan", isOn: $dock.reversePan)
                     Toggle("Reverse tilt", isOn: $dock.reverseTilt)
@@ -878,7 +880,7 @@ private struct RinkGuide: View {
                 Spacer()
                 HStack {
                     if dock.isConnected { arrow("left", -1, 0); arrow("up", 0, 1) }
-                    Button("Mark \\(min(count+1,7)) of 7") {
+                    Button("Mark \(min(count+1,7)) of 7") {
                         hint = ice.mark()
                         count = ice.count
                         if count == 7 { mapping = false }

@@ -49,11 +49,12 @@ final class DockController: ObservableObject {
     }
     func follow(_ camera: CameraController) async {
         guard camera.position == .back else { status = "Choose the rear camera first"; return }
+        let next = epoch + 1
         await setSystemTracking(false)
-        guard isConnected, !isSystemTracking else { return }
+        guard epoch == next, !Task.isCancelled, isConnected, !isSystemTracking else { return }
         let id = epoch
         let ready = await camera.prepareScout()
-        guard id == epoch else { return }
+        guard id == epoch, !Task.isCancelled else { return }
         guard ready else { status = "Enable tracking before recording or try 1080p"; return }
         scout = camera.scout
         follows = true
@@ -89,7 +90,7 @@ final class DockController: ObservableObject {
                 }
                 let pan = speed(Double(p.x) - 0.5) * self.sensitivity * (self.reversePan ? -1 : 1)
                 let tilt = speed(Double(p.y) - 0.5) * self.sensitivity * (self.reverseTilt ? -0.5 : 0.5)
-                self.status = "Following group • \\(count) detected"
+                self.status = detail.isEmpty ? "Following • \(count)" : "\(detail) • \(count)"
                 self.brakeAfter(500)
                 await self.move(pan: pan, tilt: self.followTilt ? tilt : 0)
             }
@@ -128,6 +129,7 @@ final class DockController: ObservableObject {
                           self.generation == currentGeneration
                     else { return }
 
+                    if event.state == .docked && self.isConnected && self.follows { continue }
                     if self.follows { await self.halt() }
                     let state = String(describing: event.state)
 

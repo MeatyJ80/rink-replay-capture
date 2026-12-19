@@ -698,7 +698,8 @@ final class LiveGame: ObservableObject {
             issue = "Enable Record audio in Settings and allow microphone access first."
             return
         }
-        guard selected.allSatisfy({ (try? $0.hasKey()) == true }) else {
+        let ready = selected.filter { (try? $0.hasKey()) == true }
+        guard dock != nil || ready.count == selected.count else {
             issue = "Save a key for every selected destination first."
             return
         }
@@ -732,6 +733,7 @@ final class LiveGame: ObservableObject {
         state = Dictionary(uniqueKeysWithValues: selected.map { ($0, "Starting") })
         draw(board)
         jobs.append(Task {
+            guard token == generation, !Task.isCancelled else { return }
             let ok = await camera.installLive(source)
             guard token == generation else { return }
             guard ok else {
@@ -757,14 +759,40 @@ final class LiveGame: ObservableObject {
                     issue = "Recording started without tracking. Connect MOGO and choose Follow to add tracking."
                 }
             }
-            for service in selected {
+            for service in selected where !ready.contains(service) { state[service] = "No key" }
+            for service in ready {
                 jobs.append(Task { await self.send(service, feed: source, token: token) })
             }
         })
     }
 
     private func send(_ service: StreamDestination, feed: HockeyFeed, token: UUID) async {
-        guard generation == token else { return }
+        var retry = 0
+        let delays = [2, 4, 8, 15, 30]
+        while generation == token && !Task.isCancelled {
+            let healthy = await attempt(service, feed: feed, token: token)
+            guard generation == token, !Task.isCancelled else { return }
+            if healthy { retry = 0 }
+            guard retry < delays.count else { break }
+            let delay = delays[retry]
+            retry += 1
+            state[service] = "Retry \(retry)/5"
+            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+        }
+        guard generation == token, !Task.isCancelled else { return }
+        state[service] = "Failed"
+        if state.values.allSatisfy({ $0 == "Failed" || $0 == "No key" }) {
+            if combined {
+                issue = "Streams offline after retries. Local recording continues."
+            } else {
+                stop()
+                issue = "Streaming stopped after retries. Check your connection and channel settings."
+            }
+        }
+    }
+
+    private func attempt(_ service: StreamDestination, feed: HockeyFeed, token: UUID) async -> Bool {
+        var goodChecks = 0
         let connection = RTMPConnection()
         let stream = RTMPStream(connection: connection)
         state[service] = "Connecting"
@@ -796,6 +824,7 @@ final class LiveGame: ObservableObject {
                 let healthy = await feed.healthy()
                 guard token == generation else { break }
                 if healthy && frames > 0 {
+                    goodChecks += 1
                     stalled = 0
                     state[service] = "LIVE"
                 } else {
@@ -805,21 +834,11 @@ final class LiveGame: ObservableObject {
             }
         } catch { /* Never expose server replies, URLs or keys in the UI. */ }
         feed.route(service, nil)
-        if token == generation {
-            state[service] = "Failed"
-            if state.values.allSatisfy({ $0 == "Failed" }) {
-                if combined {
-                    issue = "Streaming failed. Local recording continues. Check your channel and upload connection."
-                    return
-                }
-                stop()
-                issue = "Broadcast stopped. Check your keys, channel permissions, microphone and upload connection."
-            }
-        }
         Task.detached {
             _ = try? await stream.close()
             try? await connection.close()
         }
+        return goodChecks >= 10
     }
 
     func stop(background: Bool = false) {
@@ -947,6 +966,7 @@ final class PlayerScout: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
                     detail = "Puck assist " + detail
                 }
             } else { cue.reset() }
+            if let rink, let point = bestPoint { bestPoint = rink.framed(point) }
             if !usePuck { cue.reset() }
             Task { @MainActor [bestPoint, bestCount, detail] in action(bestPoint, bestCount, detail) }
         }
@@ -1055,9 +1075,22 @@ private struct IceView {
         for i in 0..<4 {
             let edge = simd_normalize(simd_cross(marks[i], marks[(i + 1) % 4]))
             let sign = simd_dot(edge, marks[4]) > 0 ? 1.0 : -1.0
-            if sign * simd_dot(edge, p) < -0.018 { return false }
+            let tolerance = min(0.002, abs(simd_dot(edge, marks[4])) * 0.025)
+            if sign * simd_dot(edge, p) < -tolerance { return false }
         }
         return true
+    }
+    func framed(_ point: CGPoint) -> CGPoint {
+        guard marks.count == 7, focal > 0 else { return point }
+        let aim = ray(point)
+        let anchors = marks.suffix(3)
+        guard let near = anchors.max(by: { simd_dot($0, aim) < simd_dot($1, aim) }) else { return point }
+        let depth = simd_dot(near, forward)
+        guard depth > 0.5 else { return point }
+        let x = 0.5 + simd_dot(near, right) / (2 * focal * depth)
+        let delta = CGFloat(x) - point.x
+        guard abs(delta) < 0.18 else { return point }
+        return CGPoint(x: point.x + 0.15 * delta, y: point.y)
     }
     func zone(_ p: CGPoint) -> String {
         guard marks.count == 7 else { return "" }
@@ -1132,8 +1165,9 @@ final class IceMap: @unchecked Sendable {
 private final class PuckCue {
     private var prior: [CGPoint] = []
     private var candidate: CGPoint?
+    private var velocity: CGPoint?
     private var time = 0.0
-    func reset() { prior = []; candidate = nil }
+    func reset() { prior = []; candidate = nil; velocity = nil }
     func detect(_ pixel: CVPixelBuffer, flip: Bool, ice: IceView?, group: CGPoint) -> CGPoint? {
         if let ice, ice.rate > 0.09 { reset(); return nil }
         guard CVPixelBufferGetPlaneCount(pixel) == 2,
@@ -1151,7 +1185,7 @@ private final class PuckCue {
         let now = ProcessInfo.processInfo.systemUptime
         if now - time > 0.45 { reset() }
         time = now
-        outer: for y in stride(from: dx, to: h-dx, by: step) {
+        for y in stride(from: dx, to: h-dx, by: step) {
             for x in stride(from: dx, to: w-dx, by: step) {
                 let k = y * row + x
                 guard bytes[k] < 85, bytes[k-dx] > 155, bytes[k+dx] > 155,
@@ -1162,7 +1196,7 @@ private final class PuckCue {
                 if let ice, !ice.inside(ice.ray(p)) { continue }
                 if let last = points.last, hypot(p.x-last.x, p.y-last.y) < 0.009 { continue }
                 points.append(p)
-                if points.count == 60 { break outer }
+                if points.count == 60 { reset(); return nil }
             }
         }
         defer { prior = points }
@@ -1175,8 +1209,18 @@ private final class PuckCue {
             let distance = hypot(p.x-ref.x, p.y-ref.y)
             if distance < score { score = distance; best = p }
         }
-        let confirmed = candidate != nil && score < 0.11
-        candidate = best
-        return confirmed ? best : nil
+        defer { candidate = best }
+        guard let previous = candidate, let next = best, score < 0.11 else {
+            velocity = nil
+            return nil
+        }
+        let dx = next.x - previous.x
+        let dy = next.y - previous.y
+        defer { velocity = CGPoint(x: dx, y: dy) }
+        guard let last = velocity else { return nil }
+        let dot = dx * last.x + dy * last.y
+        let magnitude = hypot(dx,dy) * hypot(last.x,last.y)
+        guard dot > magnitude * 0.65, hypot(dx-last.x,dy-last.y) < 0.045 else { return nil }
+        return next
     }
 }
