@@ -802,18 +802,33 @@ final class PlayerScout: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
             do { try handler.perform([request]) }
             catch { Task { @MainActor in action(nil, -2) }; return }
             guard ProcessInfo.processInfo.systemUptime - now < 0.55 else { return }
-            let boxes = (request.results ?? []).filter { $0.confidence >= 0.45 }.map { $0.boundingBox }.filter {
-                $0.height > 0.045 && $0.height < 0.82 && $0.midY > 0.10 && $0.midY < 0.88
+            var boxes: [CGRect] = []
+            for detection in request.results ?? [] {
+                guard detection.confidence >= 0.45 else { continue }
+                let rect: CGRect = detection.boundingBox
+                guard rect.height > 0.045, rect.height < 0.82 else { continue }
+                guard rect.midY > 0.10, rect.midY < 0.88 else { continue }
+                boxes.append(rect)
             }
-            // Favor nearby groups over isolated spectators or goalies.
-            let groups = boxes.map { anchor in boxes.filter {
-                abs($0.midX - anchor.midX) < 0.24 && abs($0.midY - anchor.midY) < 0.22
-            } }
-            let group = groups.max { $0.count < $1.count } ?? []
-            let center: CGPoint? = group.isEmpty ? nil : CGPoint(
-                x: group.reduce(CGFloat.zero) { $0 + $1.midX } / CGFloat(group.count),
-                y: group.reduce(CGFloat.zero) { $0 + $1.midY } / CGFloat(group.count))
-            Task { @MainActor in action(center, group.count) }
+            var bestCount = 0
+            var bestPoint: CGPoint?
+            for anchor in boxes {
+                var sumX: CGFloat = 0
+                var sumY: CGFloat = 0
+                var count = 0
+                for box in boxes {
+                    guard abs(box.midX - anchor.midX) < 0.24 else { continue }
+                    guard abs(box.midY - anchor.midY) < 0.22 else { continue }
+                    sumX += box.midX
+                    sumY += box.midY
+                    count += 1
+                }
+                if count > bestCount {
+                    bestCount = count
+                    bestPoint = CGPoint(x: sumX / CGFloat(count), y: sumY / CGFloat(count))
+                }
+            }
+            Task { @MainActor [bestPoint, bestCount] in action(bestPoint, bestCount) }
         }
     }
 }
