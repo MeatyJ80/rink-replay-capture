@@ -338,7 +338,7 @@ struct ContentView: View {
             .disabled(cameraBusy || camera.configuring)
             if bench.paired { Image(systemName: "ipad").foregroundStyle(.cyan) }
             Label(
-                dock.follows ? dock.status : dock.isConnected ? "Gimbal" : "No gimbal",
+                (dock.follows || dock.status.hasPrefix("Stopped")) ? dock.status : dock.isConnected ? "Gimbal" : "No gimbal",
                 systemImage: dock.isConnected
                     ? "checkmark.circle.fill"
                     : "exclamationmark.circle"
@@ -835,10 +835,10 @@ private struct StreamingSettings: View {
                     Text(live.summary)
                     Button(live.combined ? "Stop all" : "Stop broadcast", role: .destructive) { live.stop() }
                 } else {
-                    Toggle("Record + Live + Follow", isOn: $live.oneTap)
+                    Toggle("Record + Live", isOn: $live.oneTap)
                         .disabled(live.selected.isEmpty || camera.isRecording || live.saving)
                     if live.oneTap {
-                        Text("Record starts a \(live.mode.fps) fps movie, follows players with MOGO and broadcasts immediately to \(destinations) where a key is saved. Missing keys are skipped. This setting stays on. Close this screen and tap Record in landscape.")
+                        Text("Record starts a \(live.mode.fps) fps movie, broadcasts immediately to \(destinations) where a key is saved. Missing keys are skipped. This setting stays on. Close this screen and tap Record in landscape.")
                             .font(.subheadline.bold()).foregroundStyle(.orange)
                     }
                     if !live.oneTap {
@@ -954,13 +954,15 @@ private struct GimbalPanel: View {
                         Text("Power on the stand and pair your iPhone using DockKit. Mount the phone sideways.")
                         Button("Reconnect") { dock.startMonitoring() }
                     }
+                    Toggle("Follow on next Record + Live", isOn: $dock.armNext)
+                        .disabled(count != 7 || !dock.isConnected || dock.follows || busy)
                     Button("Follow player group • Beta") {
                         Task {
                             await dock.follow(camera)
                             if dock.follows { dismiss() }
                         }
                     }.disabled(!dock.isConnected || dock.follows)
-                    Text("Use the rear camera in landscape. Start before recording. This follows clusters of people and can pick up spectators. It cannot detect the puck.")
+                    Text("Mark the boards at ice level and finish all seven points, then aim at center ice. Follow looks for two moving people inside the boards. It may pause during faceoffs and board battles. Check the map for drift. Tap the red stop square to stop following.")
                         .font(.footnote)
                     Button("Apple person tracking") { Task { await dock.setSystemTracking(true) } }
                         .disabled(!dock.isConnected)
@@ -996,7 +998,7 @@ private struct GimbalPanel: View {
                 Section("Player tracking") {
                     Slider(value: $dock.sensitivity, in: 0.4...1.8, step: 0.1) { Text("Sensitivity") }
                     Text("Sensitivity \(Int((dock.sensitivity * 100).rounded()))%")
-                    Toggle("Follow vertically", isOn: $dock.followTilt)
+                    Text("Automatic follow pans horizontally between the marked ends. Manual arrows and Apple tracking bypass these limits.")
                     Toggle("Reverse pan", isOn: $dock.reversePan)
                     Toggle("Reverse tilt", isOn: $dock.reverseTilt)
                 }

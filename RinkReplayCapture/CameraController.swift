@@ -570,7 +570,9 @@ final class HockeyFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, 
     let work = DispatchQueue(label: "hockey.media", qos: .userInitiated)
     private var targets = [StreamDestination: RTMPStream]()
     private var graphic: CGImage?
-    private let slots = DispatchSemaphore(value: 4)
+    // Independent, bounded queues keep a blocked destination from starving the other.
+    private var videoSlots = [StreamDestination: DispatchSemaphore]()
+    private var audioSlots = [StreamDestination: DispatchSemaphore]()
     private let ci = CIContext(options: [.cacheIntermediates: false])
     private var pools: [Int: CVPixelBufferPool] = [:]
     private var lastSound = Date.distantPast
@@ -586,7 +588,11 @@ final class HockeyFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, 
         work.async { self.reduced.insert(service) }
     }
     func route(_ service: StreamDestination, _ stream: RTMPStream?) {
-        work.async { self.targets[service] = stream }
+        work.async {
+            self.targets[service] = stream
+            self.videoSlots[service] = stream == nil ? nil : DispatchSemaphore(value: 3)
+            self.audioSlots[service] = stream == nil ? nil : DispatchSemaphore(value: 4)
+        }
     }
 
     func overlay(_ image: CGImage?) {
@@ -632,37 +638,45 @@ final class HockeyFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, 
     func captureOutput(_ output: AVCaptureOutput, didOutput sample: CMSampleBuffer, from connection: AVCaptureConnection) {
         movie?.push(sample, video: output === video)
         if output === video { scout?.submit(sample, rotated: true) }
-        guard !targets.isEmpty, slots.wait(timeout: .now()) == .success else { return }
-        let streams = Array(targets.values)
+        guard !targets.isEmpty else { return }
         if output === video {
-            let high = targets.filter { !reduced.contains($0.key) }.map { $0.value }
-            let low = targets.filter { reduced.contains($0.key) }.map { $0.value }
             let pts = sample.presentationTimeStamp.seconds
-            let normal = high.isEmpty ? nil : compose(sample, width: mode.width)
-            let small = low.isEmpty || pts - lastLowPTS < 0.032 ? nil : compose(sample, width: 1280)
-            if small != nil { lastLowPTS = pts }
-            guard normal != nil || small != nil else { slots.signal(); return }
-            lastPicture = Date()
-            Task { [slots] in
-                defer { slots.signal() }
-                if let normal { for stream in high { await stream.append(normal) } }
-                if let small { for stream in low { await stream.append(small) } }
+            let takeLow = pts < lastLowPTS || pts - lastLowPTS >= 0.032
+            var normal: CMSampleBuffer?
+            var small: CMSampleBuffer?
+            for (service, stream) in targets {
+                let low = reduced.contains(service)
+                if low && !takeLow { continue }
+                guard let gate = videoSlots[service], gate.wait(timeout: .now()) == .success else { continue }
+                if low {
+                    if small == nil { small = compose(sample, width: 1280) }
+                } else if normal == nil { normal = compose(sample, width: mode.width) }
+                guard let frame = low ? small : normal else { gate.signal(); continue }
+                lastPicture = Date()
+                Task {
+                    defer { gate.signal() }
+                    await stream.append(frame)
+                }
             }
+            if small != nil { lastLowPTS = pts }
         } else {
             let count = AVAudioFrameCount(sample.numSamples)
             guard let desc = sample.formatDescription, let fmt = AVAudioFormat(cmAudioFormatDescription: desc) as AVAudioFormat?,
                   let pcm = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: count)
-                else { slots.signal(); return }
+                else { return }
             pcm.frameLength = count
             guard CMSampleBufferCopyPCMDataIntoAudioBufferList(sample, at: 0, frameCount: Int32(count),
-                into: pcm.mutableAudioBufferList) == noErr else { slots.signal(); return }
+                into: pcm.mutableAudioBufferList) == noErr else { return }
             let pts = sample.presentationTimeStamp
             let time = AVAudioTime(hostTime: AVAudioTime.hostTime(forSeconds: pts.seconds),
                 sampleTime: CMTimeConvertScale(pts, timescale: Int32(fmt.sampleRate), method: .default).value, atRate: fmt.sampleRate)
             lastSound = Date()
-            Task { [slots] in
-                defer { slots.signal() }
-                for stream in streams { await stream.append(pcm, when: time) }
+            for (service, stream) in targets {
+                guard let gate = audioSlots[service], gate.wait(timeout: .now()) == .success else { continue }
+                Task {
+                    defer { gate.signal() }
+                    await stream.append(pcm, when: time)
+                }
             }
         }
     }
@@ -750,6 +764,7 @@ final class LiveGame: ObservableObject {
         let source = HockeyFeed()
         source.mode = mode
         reduced.removeAll()
+        economy.removeAll()
         let token = UUID()
         generation = token
         combined = dock != nil
@@ -796,7 +811,12 @@ final class LiveGame: ObservableObject {
                     return
                 }
                 if dock.isConnected {
-                    jobs.append(Task { guard self.generation == token else { return }; await dock.follow(camera) })
+                    if dock.armNext && !dock.follows {
+                        jobs.append(Task {
+                            guard self.generation == token, dock.armNext else { return }
+                            await dock.follow(camera)
+                        })
+                    }
                 } else {
                     issue = "Recording started without tracking. Connect MOGO and choose Follow to add tracking."
                 }
@@ -808,18 +828,19 @@ final class LiveGame: ObservableObject {
         })
     }
 
+    private var economy = Set<StreamDestination>()
     private func send(_ service: StreamDestination, feed: HockeyFeed, token: UUID) async {
         var retry = 0
-        let delays = [2, 4, 8, 15, 30]
+        let delays = [2, 4, 8, 15, 30, 30, 30, 30]
         while generation == token && !Task.isCancelled {
             let healthy = await attempt(service, feed: feed, token: token)
             guard generation == token, !Task.isCancelled else { return }
             if healthy { retry = 0 }
-            if state[service] == "Switching to 720p" { try? await Task.sleep(for: .seconds(1)); continue }
+            if state[service]?.hasPrefix("Switching") == true { try? await Task.sleep(for: .seconds(1)); continue }
             guard retry < delays.count else { break }
             let delay = delays[retry]
             retry += 1
-            state[service] = "Retry \(retry)/5"
+            state[service] = "Retry \(retry)/\(delays.count)"
             do { try await Task.sleep(for: .seconds(delay)) } catch { return }
         }
         guard generation == token, !Task.isCancelled else { return }
@@ -846,7 +867,7 @@ final class LiveGame: ObservableObject {
             let profile = reduced.contains(service) ? BroadcastMode.standard : feed.mode
             var video = VideoCodecSettings(expectedFrameRate: Double(profile.fps))
             video.videoSize = CGSize(width: profile.width, height: profile.width * 9 / 16)
-            video.bitRate = profile.rate(service)
+            video.bitRate = economy.contains(service) ? 2100000 : profile.rate(service)
             let monitor = UploadWatch(limit: video.bitRate)
             await stream.setBitRateStrategy(monitor)
             video.maxKeyFrameIntervalDuration = 2
@@ -869,8 +890,14 @@ final class LiveGame: ObservableObject {
                 let frames = await stream.currentFPS
                 let media = await feed.health()
                 guard token == generation else { break }
+                let slow = await monitor.congested
+                guard generation == token, !Task.isCancelled else { break }
+                if profile == .standard && slow && !economy.contains(service) {
+                    economy.insert(service)
+                    state[service] = "Switching to low bitrate"
+                    break
+                }
                 if profile != .standard {
-                    let slow = await monitor.congested
                     if slow || ProcessInfo.processInfo.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue {
                         guard generation == token, !Task.isCancelled else { break }
                         reduced.insert(service)
@@ -882,10 +909,18 @@ final class LiveGame: ObservableObject {
                 if media.video && frames > 0 {
                     goodChecks += 1
                     stalled = 0
-                    state[service] = media.audio ? "LIVE " + profile.rawValue : "Video • No mic"
+                    state[service] = media.audio ? "LIVE " + profile.rawValue + (economy.contains(service) ? " • 2.1 Mbps" : "") : "Video • No mic"
                 } else {
                     stalled += 1
-                    if stalled >= 5 { break }
+                    state[service] = "Video stalled"
+                    if stalled >= 3 {
+                        if profile != .standard {
+                            reduced.insert(service)
+                            feed.lower(service)
+                            state[service] = "Switching to 720p"
+                        }
+                        break
+                    }
                 }
             }
         } catch { /* Never expose server replies, URLs or keys in the UI. */ }
@@ -941,12 +976,26 @@ final class PlayerScout: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
     let relay = PreviewRelay()
     let ice = IceMap()
     private let cue = PuckCue()
+    // Accessed only on the serial Vision worker. World rays remove camera pan.
+    private var previousFeet: [Ray] = []
+    private var previousTime = 0.0
+    private var lastPlay: Ray?
+    private var playTime = 0.0
     private var assist = false
     func enablePuck(_ enabled: Bool) { lock.withLock { assist = enabled } }
     typealias Handler = @MainActor @Sendable (CGPoint?, Int, String) -> Void
     private var target: Handler?
     var enabled: Bool { relay.enabled || lock.withLock { target != nil } }
-    func listen(_ action: Handler?) { lock.withLock { target = action } }
+    func listen(_ action: Handler?) {
+        lock.withLock {
+            worker.async { [self] in
+                previousFeet = []
+                lastPlay = nil
+                cue.reset()
+            }
+            target = action
+        }
+    }
     func orient(_ next: AVCaptureVideoOrientation) { lock.withLock { direction = next } }
 
     func attach(_ output: AVCaptureVideoDataOutput, to session: AVCaptureSession) {
@@ -975,7 +1024,7 @@ final class PlayerScout: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
         let calibrated = ice.count == 7
         worker.async { [self] in
             defer { lock.withLock { busy = false } }
-            if calibrated && rink == nil { Task { @MainActor in action(nil, -3, "") }; return }
+            if !calibrated || rink == nil { Task { @MainActor in action(nil, -3, "") }; return }
             guard pose == .landscapeRight || pose == .landscapeLeft else {
                 Task { @MainActor in action(nil, -1, "") }
                 return
@@ -986,37 +1035,62 @@ final class PlayerScout: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
             do { try handler.perform([request]) }
             catch { Task { @MainActor in action(nil, -2, "") }; return }
             guard ProcessInfo.processInfo.systemUptime - now < 0.55 else { return }
-            var boxes: [CGRect] = []
+            guard let surface = rink, surface.marks.count == 7 else {
+                Task { @MainActor in action(nil, -3, "") }
+                return
+            }
+            var feet: [CGPoint] = []
             for detection in request.results ?? [] {
-                guard detection.confidence >= 0.45 else { continue }
-                let rect: CGRect = detection.boundingBox
-                guard rect.height > 0.045, rect.height < 0.82 else { continue }
-                guard rect.midY > 0.10, rect.midY < 0.88 else { continue }
-                if let rink {
-                    let feet = CGPoint(x: rect.midX, y: rect.minY)
-                    if !rink.inside(rink.ray(feet)) { continue }
-                }
-                boxes.append(rect)
+                let rect = detection.boundingBox
+                guard detection.confidence >= 0.55, rect.height > 0.045, rect.height < 0.68,
+                      rect.minY > 0.015, rect.maxY < 0.995 else { continue }
+                // Vision coordinates start at bottom left. Test both sides of the skate area.
+                let foot = CGPoint(x: rect.midX, y: rect.minY)
+                let dx = rect.width * 0.20
+                guard surface.playable(CGPoint(x: foot.x - dx, y: foot.y)),
+                      surface.playable(CGPoint(x: foot.x + dx, y: foot.y)) else { continue }
+                feet.append(foot)
+            }
+            let rays = feet.map { surface.ray($0) }
+            let dt = now - previousTime
+            let old = previousFeet
+            previousFeet = rays
+            previousTime = now
+            let moving = rays.indices.filter { i in
+                guard dt > 0, dt < 0.45,
+                      let distance = old.map({ simd_distance($0, rays[i]) }).min() else { return false }
+                return distance > max(0.008, 0.038 * dt) && distance < min(0.15, dt * 0.85)
             }
             var bestCount = 0
             var bestPoint: CGPoint?
-            for anchor in boxes {
-                var sumX: CGFloat = 0
-                var sumY: CGFloat = 0
-                var count = 0
-                for box in boxes {
-                    guard abs(box.midX - anchor.midX) < 0.24 else { continue }
-                    guard abs(box.midY - anchor.midY) < 0.22 else { continue }
-                    sumX += box.midX
-                    sumY += box.midY
-                    count += 1
+            var bestScore = -Double.infinity
+            for i in moving {
+                let group = moving.filter { j in
+                    abs(feet[j].x - feet[i].x) < 0.24 && abs(feet[j].y - feet[i].y) < 0.22
                 }
-                if count > bestCount {
-                    bestCount = count
-                    bestPoint = CGPoint(x: sumX / CGFloat(count), y: sumY / CGFloat(count))
+                guard group.count >= 2 else { continue }
+                let n = CGFloat(group.count)
+                let aim = CGPoint(x: group.reduce(CGFloat.zero) { $0 + feet[$1].x } / n,
+                                  y: group.reduce(CGFloat.zero) { $0 + feet[$1].y } / n)
+                guard surface.playable(aim) else { continue }
+                var score = Double(min(group.count, 3)) - abs(Double(aim.x) - 0.5)
+                if let prior = lastPlay, now - playTime < 0.8 {
+                    let gap = simd_distance(prior, surface.ray(aim))
+                    guard gap < 0.24 else { continue }
+                    score -= 6 * gap
+                }
+                if score > bestScore {
+                    bestScore = score
+                    bestCount = group.count
+                    bestPoint = aim
                 }
             }
+            if let targetPoint = bestPoint {
+                lastPlay = surface.ray(targetPoint)
+                playTime = now
+            }
             var detail = ""
+            if bestCount < 2 { bestPoint = nil }
             if let group = bestPoint {
                 if let rink { detail = rink.zone(group) }
                 if usePuck, let puck = cue.detect(pixel, flip: !rotated && pose == .landscapeLeft, ice: rink, group: group) {
@@ -1024,9 +1098,15 @@ final class PlayerScout: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
                     detail = "Puck assist " + detail
                 }
             } else { cue.reset() }
-            if let rink, let point = bestPoint { bestPoint = rink.framed(point) }
+            if let point = bestPoint {
+                let framed = surface.framed(point)
+                bestPoint = surface.playable(framed) ? framed : nil
+            }
             if !usePuck { cue.reset() }
-            Task { @MainActor [bestPoint, bestCount, detail] in action(bestPoint, bestCount, detail) }
+            Task { @MainActor [bestPoint, bestCount, detail] in
+                guard ProcessInfo.processInfo.systemUptime - now < 0.28 else { action(nil, 0, ""); return }
+                action(bestPoint, bestCount, detail)
+            }
         }
     }
 }
@@ -1128,6 +1208,18 @@ private struct IceView {
         let y = (Double(point.y) - 0.5) * 1.125 * focal
         return simd_normalize(forward + right * x + up * y)
     }
+    func playable(_ point: CGPoint) -> Bool {
+        guard marks.count == 7 else { return false }
+        let p = ray(point)
+        for i in 0..<4 {
+            let edge = simd_cross(marks[i], marks[(i+1)%4])
+            let center = simd_dot(edge, marks[4])
+            // Exclude the outer strip near boards. Use a larger buffer facing the stands.
+            let margin = i == 0 ? 0.16 : 0.08
+            guard abs(center) > 0.00001, simd_dot(edge, p) / center > margin else { return false }
+        }
+        return true
+    }
     func inside(_ p: Ray) -> Bool {
         guard marks.count == 7 else { return true }
         for i in 0..<4 {
@@ -1196,6 +1288,25 @@ final class IceMap: @unchecked Sendable {
         let spin = sample.rotationRate
         let rate = simd_length(Ray(spin.x, spin.y, spin.z))
         return lock.withLock { IceView(forward: f, focal: focal, marks: marks, right: right, rate: rate) }
+    }
+    // Signed azimuth around gravity, relative to the center mark. Positive is right.
+    func panWindow() -> (angle: Double, left: Double, right: Double)? {
+        guard let v = view(), v.marks.count == 7, v.rate < 0.30,
+              abs(v.right.z) < 0.25, abs(v.forward.z) < 0.85,
+              let sample = motion.deviceMotion,
+              abs(ProcessInfo.processInfo.systemUptime - sample.timestamp) < 0.16 else { return nil }
+        let center = v.marks[4]
+        func azimuth(_ r: Ray) -> Double {
+            atan2(center.y*r.x - center.x*r.y, center.x*r.x + center.y*r.y)
+        }
+        let a = v.marks.map(azimuth)
+        let x = azimuth(v.forward)
+        guard a[0] < 0, a[3] < 0, a[1] > 0, a[2] > 0,
+              a.allSatisfy({ abs($0) < 1.56 }) else { return nil }
+        let left = max(a[5], max(a[0], a[3])) + 0.055
+        let right = min(a[6], min(a[1], a[2])) - 0.055
+        guard left < -0.04, right > 0.04, x >= left, x <= right else { return nil }
+        return (x, left, right)
     }
     func cancelSetup() {
         lock.withLock { marks = backup; backup.removeAll() }
@@ -1267,7 +1378,7 @@ private final class PuckCue {
                 let u = CGFloat(x) / CGFloat(w), v = CGFloat(y) / CGFloat(h)
                 let p = CGPoint(x: flip ? 1-u : u, y: flip ? v : 1-v)
                 guard abs(p.x-group.x) < 0.30, abs(p.y-group.y) < 0.28 else { continue }
-                if let ice, !ice.inside(ice.ray(p)) { continue }
+                if let ice, !ice.playable(p) { continue }
                 if let last = points.last, hypot(p.x-last.x, p.y-last.y) < 0.009 { continue }
                 points.append(p)
                 if points.count == 60 { reset(); return nil }

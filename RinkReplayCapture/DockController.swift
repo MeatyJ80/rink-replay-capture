@@ -23,7 +23,38 @@ final class DockController: ObservableObject {
     @Published var sensitivity = 1.0
     @Published var reversePan = false
     @Published var reverseTilt = false
-    @Published var followTilt = false
+    @Published var armNext = false
+    private var monitor: Task<Void, Never>?
+    private var candidate: CGPoint?
+    private var command = 0.0
+    private var origin = 0.0
+    private var deadline = 0.0
+    private func trip(_ reason: String) async {
+        clearFollow()
+        status = "Stopped • " + reason
+        await Task { @MainActor in await self.stop() }.value
+    }
+    private func watch(_ ice: IceMap, _ id: Int) {
+        monitor = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(40)) } catch { return }
+                guard let self, self.epoch == id, self.follows else { return }
+                guard let w = ice.panWindow() else {
+                    await self.trip("Check motion and rink limits"); return
+                }
+                if self.command != 0 {
+                    self.origin = self.command > 0 ? max(self.origin, w.angle) : min(self.origin, w.angle)
+                    let delta = w.angle - self.origin
+                    if delta * (self.command > 0 ? 1.0 : -1.0) < -0.025 {
+                        await self.trip("Wrong direction"); return
+                    }
+                    if ProcessInfo.processInfo.systemUptime >= self.deadline {
+                        await self.trip("No fresh frames"); return
+                    }
+                }
+            }
+        }
+    }
     private weak var scout: PlayerScout?
     private var safety: Task<Void, Never>?
     private var epoch = 0
@@ -31,6 +62,10 @@ final class DockController: ObservableObject {
     private var sending = false
 
     private func clearFollow() {
+        monitor?.cancel()
+        candidate = nil
+        command = 0
+        armNext = false
         epoch += 1
         safety?.cancel()
         scout?.listen(nil)
@@ -56,10 +91,13 @@ final class DockController: ObservableObject {
         let ready = await camera.prepareScout()
         guard id == epoch, !Task.isCancelled else { return }
         guard ready else { status = "Enable tracking before recording or try 1080p"; return }
+        guard camera.scout.ice.panWindow() != nil else {
+            await trip("Map rink and face center"); return
+        }
         scout = camera.scout
         follows = true
         status = "Looking for players"
-        brakeAfter(1200)
+        watch(camera.scout.ice, id)
         camera.scout.ice.activate()
         camera.scout.enablePuck(puckAssist)
         camera.scout.listen { [weak self, weak camera] point, count, detail in
@@ -74,25 +112,39 @@ final class DockController: ObservableObject {
             Task { @MainActor in
                 defer { self.sending = false }
                 guard self.epoch == id else { return }
-                guard let point else {
-                    self.safety?.cancel()
-                    let moving = self.filtered != nil
+                guard let w = self.scout?.ice.panWindow() else {
+                    await self.trip("Check motion and rink limits"); return
+                }
+                guard let point, count >= 2, point.x.isFinite,
+                      let last = self.candidate, abs(last.x - point.x) < 0.15 else {
+                    self.candidate = point
                     self.filtered = nil
-                    self.status = count == -3 ? "Check rink calibration" : count == -1 ? "Turn phone sideways" : count == -2 ? "Vision unavailable" : "Looking for players"
-                    if moving { await self.stop() }
+                    self.status = "Holding • looking for play"
+                    self.command = 0
+                    await self.stop()
                     return
                 }
+                self.candidate = point
                 let old = self.filtered ?? point
-                let p = CGPoint(x: old.x * 0.64 + point.x * 0.36, y: old.y * 0.64 + point.y * 0.36)
+                let p = CGPoint(x: old.x * 0.7 + point.x * 0.3, y: point.y)
                 self.filtered = p
-                func speed(_ error: Double) -> Double {
-                    max(0, abs(error) - 0.075) * (error < 0 ? -1 : 1)
+                let error = Double(p.x) - 0.5
+                let sign = error < 0 ? -1.0 : 1.0
+                let room = error < 0 ? w.angle - w.left : w.right - w.angle
+                let speed = min(0.12, max(0, abs(error) - 0.10) * self.sensitivity * 0.65)
+                let limited = min(speed, max(0, room - 0.02) * 0.65)
+                if limited < 0.018 || self.command * sign < 0 || error * (Double(point.x) - 0.5) <= 0 {
+                    self.command = 0
+                    self.status = room < 0.05 ? "Holding • rink limit" : "Holding • play centered"
+                    await self.stop()
+                    return
                 }
-                let pan = speed(Double(p.x) - 0.5) * self.sensitivity * (self.reversePan ? -1 : 1)
-                let tilt = speed(Double(p.y) - 0.5) * self.sensitivity * (self.reverseTilt ? -0.5 : 0.5)
-                self.status = detail.isEmpty ? "Following • \(count)" : "\(detail) • \(count)"
-                self.brakeAfter(500)
-                await self.move(pan: pan, tilt: self.followTilt ? tilt : 0)
+                if self.command == 0 { self.origin = w.angle }
+                self.command = sign * min(limited, abs(self.command) + 0.035)
+                self.deadline = ProcessInfo.processInfo.systemUptime + 0.38
+                self.status = "Following • \(count) " + detail
+                await self.move(pan: self.command * (self.reversePan ? -1 : 1))
+                if self.epoch != id || self.command == 0 { await self.stop() }
             }
         }
     }
@@ -136,9 +188,11 @@ final class DockController: ObservableObject {
                     if event.state == .docked,
                        let dock = event.accessory {
 
+                        let fresh = !self.isConnected
                         self.accessory = dock
                         self.isConnected = true
                         self.status = "Gimbal connected: \(state)"
+                        if fresh { await self.setSystemTracking(false) }
 
                     } else {
                         self.accessory = nil
@@ -152,6 +206,7 @@ final class DockController: ObservableObject {
                       !Task.isCancelled
                 else { return }
 
+                await self.halt()
                 self.isConnected = false
                 self.accessory = nil
                 self.status = "Connection monitor ended. Tap reconnect."
@@ -162,6 +217,7 @@ final class DockController: ObservableObject {
                       !Task.isCancelled
                 else { return }
 
+                await self.halt()
                 self.isConnected = false
                 self.accessory = nil
                 self.status = "DockKit error: \(error)"
@@ -186,6 +242,7 @@ final class DockController: ObservableObject {
 
             guard id == epoch else { return }
             isSystemTracking = enabled
+            if !enabled { await stop() }
 
             status = enabled
                 ? "Apple tracking enabled"
