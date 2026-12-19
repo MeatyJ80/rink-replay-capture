@@ -1020,7 +1020,7 @@ private struct GimbalPanel: View {
     }
 }
 
-private struct RinkDiagram: View {
+struct RinkDiagram: View {
     let count: Int
     private let spots = [CGPoint(x:12,y:12), CGPoint(x:94,y:12), CGPoint(x:94,y:52),
                          CGPoint(x:12,y:52), CGPoint(x:53,y:32), CGPoint(x:20,y:32), CGPoint(x:86,y:32)]
