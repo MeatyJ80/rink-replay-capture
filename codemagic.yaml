@@ -22,13 +22,16 @@ workflows:
           packages:
             HaishinKit:
               url: https://github.com/HaishinKit/HaishinKit.swift.git
-              exactVersion: 2.0.8
+              exactVersion: 2.3.3
           targets:
             RinkReplayCapture:
               type: application
               platform: iOS
               dependencies:
                 - package: HaishinKit
+                  product: HaishinKit
+                - package: HaishinKit
+                  product: RTMPHaishinKit
               sources:
                 - RinkReplayCapture
               settings:
@@ -96,13 +99,16 @@ workflows:
           packages:
             HaishinKit:
               url: https://github.com/HaishinKit/HaishinKit.swift.git
-              exactVersion: 2.0.8
+              exactVersion: 2.3.3
           targets:
             RinkReplayCapture:
               type: application
               platform: iOS
               dependencies:
                 - package: HaishinKit
+                  product: HaishinKit
+                - package: HaishinKit
+                  product: RTMPHaishinKit
               sources:
                 - RinkReplayCapture
               settings:
@@ -130,7 +136,10 @@ workflows:
           agvtool new-version -all "$((PROJECT_BUILD_NUMBER + 100))"
       - name: Export signed iPhone app
         script: |
-          xcode-project build-ipa --project RinkReplayCapture.xcodeproj --scheme RinkReplayCapture
+          xcode-project build-ipa --project RinkReplayCapture.xcodeproj --scheme RinkReplayCapture || {
+            grep -h -E 'error:|fatal error:' /tmp/xcodebuild_logs/*.log | head -30 || true
+            exit 1
+          }
     artifacts:
       - build/ios/ipa/*.ipa
     publishing:
