@@ -15,6 +15,8 @@ struct ContentView: View {
     @State private var showScoreSettings = false
     @StateObject private var live = LiveGame()
     @State private var showLiveInfo = false
+    @State private var mapping = false
+    @State private var markCount = 0
     @State private var showAIInfo = false
     @State private var zoomStart: CGFloat = 1
     @State private var zooming = false
@@ -89,6 +91,9 @@ struct ContentView: View {
                         }
                     )
 
+                if mapping {
+                    RinkGuide(ice: camera.scout.ice, dock: dock, mapping: $mapping, count: $markCount, wide: landscape)
+                } else {
                 VStack(spacing: 8) {
                     if board.showScoreboard {
                         ScoreboardView(board: board)
@@ -110,6 +115,7 @@ struct ContentView: View {
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
+                }
             }
             .frame(width: turn ? size.height : size.width, height: turn ? size.width : size.height)
             .rotationEffect(.degrees(turn ? (pose == .landscapeLeft ? 90 : -90) : 0))
@@ -152,7 +158,7 @@ struct ContentView: View {
             }
         }
         .sheet(isPresented: $showAIInfo) {
-            GimbalPanel(dock: dock, camera: camera)
+            GimbalPanel(mapping: $mapping, count: $markCount, busy: cameraBusy, dock: dock, camera: camera)
         }
         .task {
             UIApplication.shared.isIdleTimerDisabled = true
@@ -177,6 +183,9 @@ struct ContentView: View {
                 }
             } else if phase == .background {
                 UIApplication.shared.isIdleTimerDisabled = false
+                mapping = false
+                markCount = 0
+                camera.scout.ice.reset()
                 live.stop(background: true)
                 camera.stop()
                 board.stopClock()
@@ -764,6 +773,9 @@ private struct StreamKeySection: View {
 }
 
 private struct GimbalPanel: View {
+    @Binding var mapping: Bool
+    @Binding var count: Int
+    let busy: Bool
     @ObservedObject var dock: DockController
     @ObservedObject var camera: CameraController
     @Environment(\.dismiss) private var dismiss
@@ -786,6 +798,25 @@ private struct GimbalPanel: View {
                         .font(.footnote)
                     Button("Apple person tracking") { Task { await dock.setSystemTracking(true) } }
                         .disabled(!dock.isConnected)
+                }
+                Section("Rink setup") {
+                    Toggle("Puck assist • Experimental", isOn: $dock.puckAssist)
+                    Text("Uses small moving dark spots near players to help frame play. Skates and sticks can trigger it.")
+                        .font(.footnote)
+                    Button(count == 7 ? "Remap rink" : "Mark rink boundaries") {
+                        Task {
+                            if dock.isConnected { await dock.setSystemTracking(false); await dock.halt() }
+                            camera.scout.ice.begin()
+                            count = 0
+                            mapping = true
+                            dismiss()
+                        }
+                    }.disabled(busy || camera.position != .back)
+                    if count == 7 {
+                        Button("Clear rink", role: .destructive) { camera.scout.ice.reset(); count = 0 }
+                    }
+                    Text("Motion sensors adjust the rink map as you pan and pause puck assist on fast turns. Use the rear camera before recording. Keep the stand in place and the phone level. Remap if alignment drifts. Going to the background clears the map.")
+                        .font(.footnote)
                 }
                 Section("Manual override") {
                     HStack {
@@ -820,5 +851,45 @@ private struct GimbalPanel: View {
         Button { Task { await dock.nudge(x, y) } } label: {
             Image(systemName: "arrow." + name).frame(maxWidth: .infinity, minHeight: 36)
         }.accessibilityLabel("Move " + name)
+    }
+}
+
+private struct RinkGuide: View {
+    let ice: IceMap
+    @ObservedObject var dock: DockController
+    @Binding var mapping: Bool
+    @Binding var count: Int
+    let wide: Bool
+    @State private var hint: String?
+    var body: some View {
+        ZStack {
+            Image(systemName: "scope").font(.system(size: 46)).foregroundStyle(.yellow).shadow(radius: 2)
+            VStack {
+                HStack {
+                    Button("Cancel") { ice.reset(); count = 0; mapping = false }
+                    Spacer()
+                    VStack {
+                        Text(wide ? "Aim at " + IceMap.steps[min(count, 6)] : "Turn sideways").bold()
+                        Text(hint ?? "Center the crosshair at ice level • Hold still").font(.caption)
+                    }
+                    Spacer()
+                    Button("Undo") { ice.undo(); count = ice.count; hint = nil }.disabled(count == 0)
+                }.padding(10).background(.black.opacity(0.8))
+                Spacer()
+                HStack {
+                    if dock.isConnected { arrow("left", -1, 0); arrow("up", 0, 1) }
+                    Button("Mark \\(min(count+1,7)) of 7") {
+                        hint = ice.mark()
+                        count = ice.count
+                        if count == 7 { mapping = false }
+                    }.disabled(!wide).tint(.blue)
+                    if dock.isConnected { arrow("down", 0, -1); arrow("right", 1, 0) }
+                }.buttonStyle(.borderedProminent).controlSize(.large).padding(8).background(.black.opacity(0.7), in: Capsule())
+            }.padding(10)
+        }.foregroundStyle(.white)
+    }
+    private func arrow(_ name: String, _ x: Double, _ y: Double) -> some View {
+        Button { Task { await dock.nudge(x,y) } } label: { Image(systemName: "arrow." + name) }
+            .accessibilityLabel("Aim " + name)
     }
 }

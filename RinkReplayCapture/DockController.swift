@@ -14,6 +14,12 @@ final class DockController: ObservableObject {
     private var generation = 0
 
     @Published private(set) var follows = false
+    @Published var puckAssist = UserDefaults.standard.bool(forKey: "game.puck") {
+        didSet {
+            UserDefaults.standard.set(puckAssist, forKey: "game.puck")
+            scout?.enablePuck(puckAssist)
+        }
+    }
     @Published var sensitivity = 1.0
     @Published var reversePan = false
     @Published var reverseTilt = false
@@ -53,7 +59,9 @@ final class DockController: ObservableObject {
         follows = true
         status = "Looking for players"
         brakeAfter(1200)
-        camera.scout.listen { [weak self, weak camera] point, count in
+        camera.scout.ice.activate()
+        camera.scout.enablePuck(puckAssist)
+        camera.scout.listen { [weak self, weak camera] point, count, detail in
             guard let self, self.epoch == id, self.follows else { return }
             guard camera?.position == .back else {
                 self.clearFollow()
@@ -69,7 +77,7 @@ final class DockController: ObservableObject {
                     self.safety?.cancel()
                     let moving = self.filtered != nil
                     self.filtered = nil
-                    self.status = count == -1 ? "Turn phone sideways" : count == -2 ? "Vision unavailable" : "Looking for players"
+                    self.status = count == -3 ? "Check rink calibration" : count == -1 ? "Turn phone sideways" : count == -2 ? "Vision unavailable" : "Looking for players"
                     if moving { await self.stop() }
                     return
                 }

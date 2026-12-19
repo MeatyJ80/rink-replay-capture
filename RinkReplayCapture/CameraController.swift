@@ -104,6 +104,7 @@ final class CameraController: NSObject, ObservableObject,
                 Task { @MainActor in
                     self.minimumZoom = minimum
                     self.maximumZoom = maximum
+                    self.scout.ice.lens(device)
                     self.zoomFactor = target
                 }
             } catch {
@@ -269,6 +270,7 @@ final class CameraController: NSObject, ObservableObject,
                 self.configuring = false
                 self.position = device.position
                 self.lensName = device.position == .back ? "Rear" : "Front"
+                self.scout.ice.lens(device)
                 self.zoomFactor = device.videoZoomFactor
                 self.applyDirection()
                 self.actualQuality = quality
@@ -501,6 +503,7 @@ extension CameraController {
                     device.activeVideoMinFrameDuration = CMTime(value: 1, timescale: 30)
                     device.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: 30)
                     device.unlockForConfiguration()
+                    feed.scout?.ice.lens(device)
                 } catch { cont.resume(returning: false); return }
                 for output in [feed.video as AVCaptureOutput, feed.audio as AVCaptureOutput] {
                     guard session.canAddOutput(output) else { cont.resume(returning: false); return }
@@ -860,7 +863,11 @@ final class PlayerScout: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
     private var direction = AVCaptureVideoOrientation.portrait
     private var busy = false
     private var last = 0.0
-    typealias Handler = @MainActor @Sendable (CGPoint?, Int) -> Void
+    let ice = IceMap()
+    private let cue = PuckCue()
+    private var assist = false
+    func enablePuck(_ enabled: Bool) { lock.withLock { assist = enabled } }
+    typealias Handler = @MainActor @Sendable (CGPoint?, Int, String) -> Void
     private var target: Handler?
     var enabled: Bool { lock.withLock { target != nil } }
     func listen(_ action: Handler?) { lock.withLock { target = action } }
@@ -885,18 +892,22 @@ final class PlayerScout: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
         busy = true
         last = now
         let pose = direction
+        let usePuck = assist
         lock.unlock()
+        let rink = ice.view()
+        let calibrated = ice.count == 7
         worker.async { [self] in
             defer { lock.withLock { busy = false } }
+            if calibrated && rink == nil { Task { @MainActor in action(nil, -3, "") }; return }
             guard pose == .landscapeRight || pose == .landscapeLeft else {
-                Task { @MainActor in action(nil, -1) }
+                Task { @MainActor in action(nil, -1, "") }
                 return
             }
             let request = VNDetectHumanRectanglesRequest()
             request.upperBodyOnly = false
             let handler = VNImageRequestHandler(cvPixelBuffer: pixel, orientation: rotated || pose == .landscapeRight ? .up : .down, options: [:])
             do { try handler.perform([request]) }
-            catch { Task { @MainActor in action(nil, -2) }; return }
+            catch { Task { @MainActor in action(nil, -2, "") }; return }
             guard ProcessInfo.processInfo.systemUptime - now < 0.55 else { return }
             var boxes: [CGRect] = []
             for detection in request.results ?? [] {
@@ -904,6 +915,10 @@ final class PlayerScout: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
                 let rect: CGRect = detection.boundingBox
                 guard rect.height > 0.045, rect.height < 0.82 else { continue }
                 guard rect.midY > 0.10, rect.midY < 0.88 else { continue }
+                if let rink {
+                    let feet = CGPoint(x: rect.midX, y: rect.minY)
+                    if !rink.inside(rink.ray(feet)) { continue }
+                }
                 boxes.append(rect)
             }
             var bestCount = 0
@@ -924,7 +939,16 @@ final class PlayerScout: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
                     bestPoint = CGPoint(x: sumX / CGFloat(count), y: sumY / CGFloat(count))
                 }
             }
-            Task { @MainActor [bestPoint, bestCount] in action(bestPoint, bestCount) }
+            var detail = ""
+            if let group = bestPoint {
+                if let rink { detail = rink.zone(group) }
+                if usePuck, let puck = cue.detect(pixel, flip: !rotated && pose == .landscapeLeft, ice: rink, group: group) {
+                    bestPoint = CGPoint(x: group.x * 0.68 + puck.x * 0.32, y: group.y * 0.85 + puck.y * 0.15)
+                    detail = "Puck assist " + detail
+                }
+            } else { cue.reset() }
+            if !usePuck { cue.reset() }
+            Task { @MainActor [bestPoint, bestCount, detail] in action(bestPoint, bestCount, detail) }
         }
     }
 }
@@ -1007,5 +1031,152 @@ final class GameMovie: @unchecked Sendable {
             let url = writer.status == .completed ? writer.outputURL : nil
             Task { @MainActor in done(url, audio) }
         }
+    }
+}
+
+import CoreMotion
+import simd
+
+private typealias Ray = SIMD3<Double>
+private struct IceView {
+    let forward: Ray
+    let focal: Double
+    let marks: [Ray]
+    let right: Ray
+    let rate: Double
+    var up: Ray { simd_cross(right, forward) }
+    func ray(_ point: CGPoint) -> Ray {
+        let x = (Double(point.x) - 0.5) * 2 * focal
+        let y = (Double(point.y) - 0.5) * 1.125 * focal
+        return simd_normalize(forward + right * x + up * y)
+    }
+    func inside(_ p: Ray) -> Bool {
+        guard marks.count == 7 else { return true }
+        for i in 0..<4 {
+            let edge = simd_normalize(simd_cross(marks[i], marks[(i + 1) % 4]))
+            let sign = simd_dot(edge, marks[4]) > 0 ? 1.0 : -1.0
+            if sign * simd_dot(edge, p) < -0.018 { return false }
+        }
+        return true
+    }
+    func zone(_ p: CGPoint) -> String {
+        guard marks.count == 7 else { return "" }
+        let r = ray(p)
+        let scores = marks.suffix(3).map { simd_dot(r, $0) }
+        if scores[1] > scores[0] && scores[1] > scores[2] { return "Left end" }
+        return scores[2] > scores[0] ? "Right end" : "Center"
+    }
+}
+
+final class IceMap: @unchecked Sendable {
+    private let motion = CMMotionManager()
+    private let lock = NSLock()
+    private var marks: [Ray] = []
+    private var focal = 0.65
+    static let steps = ["Far left boards", "Far right boards", "Near right boards", "Near left boards", "Center ice", "Left goal", "Right goal"]
+    func lens(_ device: AVCaptureDevice) {
+        let f = tan(Double(device.activeFormat.videoFieldOfView) * .pi / 360) / Double(device.videoZoomFactor)
+        lock.withLock { focal = f }
+    }
+    func reset() {
+        lock.withLock { marks.removeAll() }
+        motion.stopDeviceMotionUpdates()
+    }
+    func begin() {
+        reset()
+        activate()
+    }
+    func activate() {
+        guard motion.isDeviceMotionAvailable, !motion.isDeviceMotionActive else { return }
+        motion.deviceMotionUpdateInterval = 1.0 / 30
+        motion.startDeviceMotionUpdates(using: .xArbitraryZVertical)
+    }
+    var count: Int { lock.withLock { marks.count } }
+    func undo() { lock.withLock { if !marks.isEmpty { marks.removeLast() } } }
+    fileprivate func view() -> IceView? {
+        guard let sample = motion.deviceMotion, abs(ProcessInfo.processInfo.systemUptime - sample.timestamp) < 0.6 else { return nil }
+        let m = sample.attitude.rotationMatrix
+        let f = Ray(-m.m31, -m.m32, -m.m33)
+        guard abs(f.z) < 0.98 else { return nil }
+        let axis = Ray(m.m21, m.m22, m.m23)
+        let horizontal = simd_cross(f, Ray(0,0,1))
+        let right = simd_dot(axis, horizontal) > 0 ? axis : -axis
+        let spin = sample.rotationRate
+        let rate = simd_length(Ray(spin.x, spin.y, spin.z))
+        return lock.withLock { IceView(forward: f, focal: focal, marks: marks, right: right, rate: rate) }
+    }
+    func mark() -> String? {
+        guard let v = view() else { return "Hold steady • waiting for motion data" }
+        guard v.rate < 0.055 else { return "Hold still before marking" }
+        let r = v.forward
+        if v.marks.contains(where: { simd_dot(r, $0) > 0.99995 }) { return "Aim at a different point" }
+        if v.marks.count == 4 {
+            for i in 0..<4 {
+                let normal = simd_cross(v.marks[i], v.marks[(i+1)%4])
+                let side = simd_dot(normal, r)
+                if abs(side) < 0.00001 || side * simd_dot(normal, v.marks[(i+2)%4]) <= 0 || side * simd_dot(normal, v.marks[(i+3)%4]) <= 0 {
+                    return "Center outside boards • redo corners"
+                }
+            }
+        }
+        if v.marks.count >= 5 {
+            let check = IceView(forward: r, focal: v.focal, marks: Array(v.marks.prefix(5)) + [r,r], right: v.right, rate: v.rate)
+            if !check.inside(r) { return "Aim inside the boards" }
+        }
+        if v.marks.count < 7 { lock.withLock { marks.append(r) } }
+        return nil
+    }
+}
+
+// Lightweight multi-frame cue, never drives the camera without skaters.
+private final class PuckCue {
+    private var prior: [CGPoint] = []
+    private var candidate: CGPoint?
+    private var time = 0.0
+    func reset() { prior = []; candidate = nil }
+    func detect(_ pixel: CVPixelBuffer, flip: Bool, ice: IceView?, group: CGPoint) -> CGPoint? {
+        if let ice, ice.rate > 0.09 { reset(); return nil }
+        guard CVPixelBufferGetPlaneCount(pixel) == 2,
+              CVPixelBufferLockBaseAddress(pixel, .readOnly) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(pixel, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddressOfPlane(pixel, 0) else { return nil }
+        let bytes = base.assumingMemoryBound(to: UInt8.self)
+        let w = CVPixelBufferGetWidthOfPlane(pixel, 0)
+        let h = CVPixelBufferGetHeightOfPlane(pixel, 0)
+        let row = CVPixelBufferGetBytesPerRowOfPlane(pixel, 0)
+        let step = max(1, w / 900)
+        let dx = step * 5
+        let dy = step * 4 * row
+        var points: [CGPoint] = []
+        let now = ProcessInfo.processInfo.systemUptime
+        if now - time > 0.45 { reset() }
+        time = now
+        outer: for y in stride(from: dx, to: h-dx, by: step) {
+            for x in stride(from: dx, to: w-dx, by: step) {
+                let k = y * row + x
+                guard bytes[k] < 85, bytes[k-dx] > 155, bytes[k+dx] > 155,
+                      bytes[k-dy] > 155, bytes[k+dy] > 155, bytes[k+1] < 115 else { continue }
+                let u = CGFloat(x) / CGFloat(w), v = CGFloat(y) / CGFloat(h)
+                let p = CGPoint(x: flip ? 1-u : u, y: flip ? v : 1-v)
+                guard abs(p.x-group.x) < 0.30, abs(p.y-group.y) < 0.28 else { continue }
+                if let ice, !ice.inside(ice.ray(p)) { continue }
+                if let last = points.last, hypot(p.x-last.x, p.y-last.y) < 0.009 { continue }
+                points.append(p)
+                if points.count == 60 { break outer }
+            }
+        }
+        defer { prior = points }
+        var best: CGPoint?
+        var score: CGFloat = 1
+        for p in points {
+            let d = prior.map { hypot(p.x-$0.x, p.y-$0.y) }.min() ?? 1
+            guard d > 0.004, d < 0.11 else { continue }
+            let ref = candidate ?? group
+            let distance = hypot(p.x-ref.x, p.y-ref.y)
+            if distance < score { score = distance; best = p }
+        }
+        let confirmed = candidate != nil && score < 0.11
+        candidate = best
+        return confirmed ? best : nil
     }
 }
