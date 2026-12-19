@@ -25,37 +25,29 @@ final class CameraController: NSObject, ObservableObject,
     @Published var maximumZoom: CGFloat = 10.0
 
     private weak var preview: AVCaptureVideoPreviewLayer?
-    private var activeDevice: AVCaptureDevice?
-    private var rotation: AVCaptureDevice.RotationCoordinator?
-    private var rotationObservation: NSKeyValueObservation?
+    @Published var lensError: String?
+    @Published private(set) var lensName = "Starting"
+    @Published private(set) var configuring = false
+    private var videoDirection: AVCaptureVideoOrientation = .portrait
 
     func attachPreview(_ layer: AVCaptureVideoPreviewLayer) {
         preview = layer
-        configureRotation()
+        applyDirection()
     }
 
-    private func configureRotation() {
-        rotationObservation = nil
-        rotation = nil
-        guard let preview, let activeDevice else { return }
-        let coordinator = AVCaptureDevice.RotationCoordinator(
-            device: activeDevice, previewLayer: preview
-        )
-        rotation = coordinator
-        rotationObservation = coordinator.observe(
-            \.videoRotationAngleForHorizonLevelPreview, options: [.initial, .new]
-        ) { [weak self] _, _ in
-            Task { @MainActor in self?.updatePreviewAngle() }
-        }
+    func orient(_ direction: AVCaptureVideoOrientation) {
+        videoDirection = direction
+        applyDirection()
     }
 
-    private func updatePreviewAngle() {
-        guard let angle = rotation?.videoRotationAngleForHorizonLevelPreview,
-              let connection = preview?.connection,
-              connection.isVideoRotationAngleSupported(angle) else { return }
+    private func applyDirection() {
+        guard let connection = preview?.connection,
+              connection.isVideoOrientationSupported else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        connection.videoRotationAngle = angle
+        if connection.videoOrientation != videoDirection {
+            connection.videoOrientation = videoDirection
+        }
         CATransaction.commit()
     }
 
@@ -124,12 +116,15 @@ final class CameraController: NSObject, ObservableObject,
         let fps = self.frameRate
         let audio = self.audioEnabled
 
+        guard !configuring else { return }
+        configuring = true
         status = "Configuring camera"
 
         queue.async {
             session.beginConfiguration()
 
-            for input in session.inputs {
+            let previousInputs = session.inputs
+            for input in previousInputs {
                 session.removeInput(input)
             }
 
@@ -138,12 +133,22 @@ final class CameraController: NSObject, ObservableObject,
                 for: .video,
                 position: position
             ),
+            device.position == position,
             let input = try? AVCaptureDeviceInput(device: device),
             session.canAddInput(input) else {
+                for previous in previousInputs where session.canAddInput(previous) {
+                    session.addInput(previous)
+                }
+                let previousVideo = previousInputs.compactMap { $0 as? AVCaptureDeviceInput }
+                    .first { $0.device.hasMediaType(.video) }?.device
                 session.commitConfiguration()
-
                 Task { @MainActor in
-                    self.status = "Camera unavailable"
+                    self.position = previousVideo?.position ?? .back
+                    self.configuring = false
+                    self.applyDirection()
+                    self.status = previousVideo == nil ? "Camera unavailable" : "Camera active"
+                    self.lensName = previousVideo == nil ? "Retry rear" : (self.position == .back ? "Rear" : "Front")
+                    self.lensError = position == .back ? "Rear camera unavailable" : "Front camera unavailable"
                 }
                 return
             }
@@ -231,8 +236,11 @@ final class CameraController: NSObject, ObservableObject,
             }
 
             Task { @MainActor in
-                self.activeDevice = device
-                self.configureRotation()
+                self.configuring = false
+                self.position = device.position
+                self.lensName = device.position == .back ? "Rear" : "Front"
+                self.zoomFactor = device.videoZoomFactor
+                self.applyDirection()
                 self.actualQuality = quality
                 self.status = "Camera active"
             }
@@ -242,7 +250,8 @@ final class CameraController: NSObject, ObservableObject,
     func switchCamera() {
         guard !isRecording, !isFinalizing else { return }
 
-        position = position == .back ? .front : .back
+        guard !configuring else { return }
+        position = lensName == "Rear" ? .front : .back
         configure()
     }
 
@@ -273,7 +282,7 @@ final class CameraController: NSObject, ObservableObject,
         let url = documents.appendingPathComponent(filename)
 
         // Keep a single orientation for each movie, even when the preview rotates.
-        let captureAngle = rotation?.videoRotationAngleForHorizonLevelCapture
+        let direction = videoDirection
         isRecording = true
         elapsedTime = 0
         status = "Starting recording"
@@ -290,8 +299,8 @@ final class CameraController: NSObject, ObservableObject,
                 return
             }
 
-            if let captureAngle, connection.isVideoRotationAngleSupported(captureAngle) {
-                connection.videoRotationAngle = captureAngle
+            if connection.isVideoOrientationSupported {
+                connection.videoOrientation = direction
             }
             output.startRecording(
                 to: url,
@@ -409,11 +418,13 @@ final class CameraPreviewView: UIView {
 
 struct CameraPreview: UIViewRepresentable {
     let camera: CameraController
+    let direction: AVCaptureVideoOrientation
 
     func makeUIView(context: Context) -> CameraPreviewView {
         let view = CameraPreviewView()
         view.previewLayer.session = camera.session
         view.previewLayer.videoGravity = .resizeAspectFill
+        camera.orient(direction)
         camera.attachPreview(view.previewLayer)
         return view
     }
@@ -421,5 +432,7 @@ struct CameraPreview: UIViewRepresentable {
     func updateUIView(
         _ uiView: CameraPreviewView,
         context: Context
-    ) {}
+    ) {
+        camera.orient(direction)
+    }
 }

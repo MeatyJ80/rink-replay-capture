@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import AVFoundation
 import Security
 
 struct ContentView: View {
@@ -16,6 +17,24 @@ struct ContentView: View {
     @State private var showAIInfo = false
     @State private var zoomStart: CGFloat = 1
     @State private var zooming = false
+
+    @State private var pose = UIDeviceOrientation.unknown
+
+    private func readPose() {
+        let next = UIDevice.current.orientation
+        if next.isLandscape || next.isPortrait { pose = next }
+    }
+
+    private func direction(wide: Bool) -> AVCaptureVideoOrientation {
+        if pose == .landscapeLeft { return .landscapeRight }
+        if pose == .landscapeRight { return .landscapeLeft }
+        if wide {
+            let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+                .first { $0.activationState == .foregroundActive }
+            return scene?.interfaceOrientation == .landscapeLeft ? .landscapeLeft : .landscapeRight
+        }
+        return .portrait
+    }
 
     private var cameraBusy: Bool {
         camera.isRecording || camera.isFinalizing
@@ -34,13 +53,15 @@ struct ContentView: View {
 
     var body: some View {
         GeometryReader { geometry in
-            let landscape =
-                geometry.size.width > geometry.size.height
+            let wide = geometry.size.width > geometry.size.height
+            let turn = !wide && pose.isLandscape
+            let landscape = wide || turn
+            let size = geometry.size
 
             ZStack {
                 Color.black.ignoresSafeArea()
 
-                CameraPreview(camera: camera)
+                CameraPreview(camera: camera, direction: direction(wide: wide))
                     .ignoresSafeArea()
                     .contentShape(Rectangle())
                     .gesture(
@@ -89,7 +110,21 @@ struct ContentView: View {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
             }
+            .frame(width: turn ? size.height : size.width, height: turn ? size.width : size.height)
+            .rotationEffect(.degrees(turn ? (pose == .landscapeLeft ? 90 : -90) : 0))
+            .position(x: size.width / 2, y: size.height / 2)
         }
+        .onAppear {
+            UIDevice.current.beginGeneratingDeviceOrientationNotifications()
+            readPose()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)) { _ in
+            readPose()
+        }
+        .alert("Camera", isPresented: Binding(get: { camera.lensError != nil },
+            set: { if !$0 { camera.lensError = nil } })) {
+            Button("OK", role: .cancel) { camera.lensError = nil }
+        } message: { Text(camera.lensError ?? "") }
         .preferredColorScheme(.dark)
         .statusBarHidden(true)
         .persistentSystemOverlays(.hidden)
@@ -123,6 +158,7 @@ struct ContentView: View {
             dock.startMonitoring()
         }
         .onDisappear {
+            UIDevice.current.endGeneratingDeviceOrientationNotifications()
             UIApplication.shared.isIdleTimerDisabled = false
 
             Task {
@@ -151,6 +187,14 @@ struct ContentView: View {
 
     private var statusBar: some View {
         HStack(spacing: 8) {
+            Button { camera.switchCamera() } label: {
+                Label(camera.configuring ? "Starting" : camera.lensName, systemImage: "camera.rotate.fill")
+                    .padding(.horizontal, 8)
+                    .frame(minHeight: 44)
+                    .background(.white.opacity(0.16), in: Capsule())
+            }
+            .accessibilityHint("Switch between rear and front cameras")
+            .disabled(cameraBusy || camera.configuring)
             Label(
                 dock.isConnected ? "Gimbal" : "No gimbal",
                 systemImage: dock.isConnected
@@ -474,7 +518,7 @@ struct ContentView: View {
                         }
                     }
 
-                    Button("Switch Camera") {
+                    Button(camera.position == .back ? "Use Front Camera" : "Use Rear Camera") {
                         camera.switchCamera()
                     }
                 }
@@ -543,7 +587,7 @@ struct ContentView: View {
                 }
 
                 Section {
-                    Text("Rink Replay Capture V3.1")
+                    Text("Rink Replay Hockey 3.1 • Camera rotation update")
                     Text(camera.status)
                         .font(.caption)
                 }

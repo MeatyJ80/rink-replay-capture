@@ -90,6 +90,28 @@ struct TeamScoreBox: View {
     let homeTeam: Bool
     let showLogo: Bool
 
+    private var title: String {
+        let name = team.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let short = team.abbreviation.trimmingCharacters(in: .whitespacesAndNewlines)
+        let side = homeTeam ? "HOME" : "AWAY"
+        if name.isEmpty || name.uppercased() == side { return short.isEmpty ? side : short.uppercased() }
+        return name
+    }
+
+    private var subtitle: String {
+        let side = homeTeam ? "HOME" : "AWAY"
+        let short = team.abbreviation.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        return short.isEmpty || short == side || short == title.uppercased() ? side : side + " · " + String(short.prefix(5))
+    }
+
+    private var ink: Color {
+        let hex = UInt64(team.colorHex.trimmingCharacters(in: CharacterSet.alphanumerics.inverted), radix: 16) ?? 0
+        let r = Double((hex >> 16) & 255)
+        let g = Double((hex >> 8) & 255)
+        let b = Double(hex & 255)
+        return r * 0.299 + g * 0.587 + b * 0.114 > 148 ? .black : .white
+    }
+
     var body: some View {
         HStack(spacing: 0) {
             if !homeTeam {
@@ -103,11 +125,11 @@ struct TeamScoreBox: View {
                     Image(uiImage: image)
                         .resizable()
                         .scaledToFit()
-                        .frame(width: 28, height: 28)
+                        .frame(width: 25, height: 25)
                 }
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(team.abbreviation.uppercased())
+                    Text(title)
                         .font(.system(
                             size: 13,
                             weight: .heavy
@@ -115,7 +137,10 @@ struct TeamScoreBox: View {
                         .lineLimit(1)
                         .minimumScaleFactor(0.6)
 
-                    Text(homeTeam ? "HOME" : "AWAY")
+                    Text(title.uppercased() == (homeTeam ? "HOME" : "AWAY")
+                         ? "EDIT TEAM" : subtitle)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
                         .font(.system(
                             size: 8,
                             weight: .medium
@@ -123,7 +148,8 @@ struct TeamScoreBox: View {
                         .opacity(0.8)
                 }
             }
-            .padding(.horizontal, 8)
+            .foregroundStyle(ink)
+            .padding(.horizontal, 6)
             .padding(.vertical, 7)
 
             if homeTeam {
@@ -146,6 +172,7 @@ struct TeamScoreBox: View {
             .monospacedDigit()
             .padding(.horizontal, 10)
             .frame(minHeight: 44)
+            .fixedSize()
             .background(Color.black.opacity(0.75))
     }
 }
@@ -178,54 +205,59 @@ struct ScoreEditor: View {
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 24) {
-                Text(team.name)
-                    .font(.title.bold())
+            Form {
+                Section {
+                    VStack(spacing: 10) {
+                        TeamScoreBox(team: team, score: score.wrappedValue, homeTeam: homeTeam, showLogo: board.showLogos)
 
-                HStack(spacing: 28) {
-                    Button {
-                        board.changeScore(
-                            homeTeam: homeTeam,
-                            amount: -1
+                        HStack(spacing: 28) {
+                            Button {
+                                board.changeScore(
+                                    homeTeam: homeTeam,
+                                    amount: -1
+                                )
+                            } label: {
+                                Image(systemName: "minus.circle.fill")
+                                    .font(.system(size: 48))
+                            }
+
+                            Text("\(score.wrappedValue)")
+                                .font(.system(
+                                    size: 52,
+                                    weight: .heavy
+                                ))
+                                .monospacedDigit()
+
+                            Button {
+                                board.changeScore(
+                                    homeTeam: homeTeam,
+                                    amount: 1
+                                )
+                            } label: {
+                                Image(systemName: "plus.circle.fill")
+                                    .font(.system(size: 48))
+                            }
+                        }
+                        .foregroundStyle(team.color)
+
+                        TextField(
+                            "Enter score",
+                            value: score,
+                            format: .number
                         )
-                    } label: {
-                        Image(systemName: "minus.circle.fill")
-                            .font(.system(size: 48))
-                    }
+                        .keyboardType(.numberPad)
+                        .multilineTextAlignment(.center)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(maxWidth: 160)
 
-                    Text("\(score.wrappedValue)")
-                        .font(.system(
-                            size: 80,
-                            weight: .heavy
-                        ))
-                        .monospacedDigit()
-
-                    Button {
-                        board.changeScore(
-                            homeTeam: homeTeam,
-                            amount: 1
-                        )
-                    } label: {
-                        Image(systemName: "plus.circle.fill")
-                            .font(.system(size: 48))
                     }
+                    .frame(maxWidth: .infinity)
+                    .buttonStyle(.borderless)
                 }
-                .foregroundStyle(team.color)
-
-                TextField(
-                    "Enter score",
-                    value: score,
-                    format: .number
-                )
-                .keyboardType(.numberPad)
-                .multilineTextAlignment(.center)
-                .textFieldStyle(.roundedBorder)
-                .frame(maxWidth: 160)
-
-                Spacer(minLength: 0)
+                TeamSettingsView(board: board, homeTeam: homeTeam)
             }
-            .padding()
-            .navigationTitle("Edit Score")
+            .scrollDismissesKeyboard(.interactively)
+            .navigationTitle(homeTeam ? "Home • Score & Team" : "Away • Score & Team")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -368,10 +400,15 @@ struct TeamSettingsView: View {
 
     var body: some View {
         Section(homeTeam ? "Home Team" : "Away Team") {
-            TextField("Team name", text: team.name)
+            LabeledContent("Name") {
+                TextField("Team name", text: team.name)
+                    .multilineTextAlignment(.trailing)
+                    .textInputAutocapitalization(.words)
+                    .autocorrectionDisabled()
+            }
 
             TextField(
-                "Scoreboard abbreviation",
+                "Short name (optional)",
                 text: team.abbreviation
             )
             .textInputAutocapitalization(.characters)
@@ -434,6 +471,7 @@ struct TeamSettingsView: View {
                       let image = UIImage(data: data)
                 else { return }
 
+                board.showLogos = true
                 board.setLogo(
                     image,
                     homeTeam: homeTeam
