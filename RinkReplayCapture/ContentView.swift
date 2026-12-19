@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import Security
 
 struct ContentView: View {
     @EnvironmentObject private var dock: DockController
@@ -98,13 +99,15 @@ struct ContentView: View {
         .sheet(isPresented: $showScoreSettings) {
             ScoreboardSettingsView(board: board)
         }
-        .alert(
-            "Livestreaming",
-            isPresented: $showLiveInfo
-        ) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text("RTMP streaming is coming in the next development stage.")
+        .sheet(isPresented: $showLiveInfo) {
+            NavigationStack {
+                StreamingSettings()
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("Done") { showLiveInfo = false }
+                        }
+                    }
+            }
         }
         .alert(
             "Hockey AI",
@@ -438,6 +441,10 @@ struct ContentView: View {
     private var settingsView: some View {
         NavigationStack {
             Form {
+                Section("Live") {
+                    NavigationLink("Stream keys") { StreamingSettings() }
+                }
+
                 Section("Recording") {
                     Picker(
                         "Resolution",
@@ -550,6 +557,138 @@ struct ContentView: View {
                     }
                 }
             }
+        }
+    }
+}
+
+enum StreamDestination: String, CaseIterable {
+    case twitch = "Twitch"
+    case youtube = "YouTube"
+
+    var server: String {
+        switch self {
+        case .twitch: return "rtmp://live.twitch.tv/app"
+        case .youtube: return "rtmps://a.rtmps.youtube.com:443/live2"
+        }
+    }
+
+    private var query: [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: (Bundle.main.bundleIdentifier ?? "RinkReplayCapture") + ".streamKeys",
+            kSecAttrAccount as String: rawValue,
+            kSecAttrSynchronizable as String: false
+        ]
+    }
+
+    func hasKey() throws -> Bool {
+        let status = SecItemCopyMatching(query as CFDictionary, nil)
+        if status == errSecItemNotFound { return false }
+        guard status == errSecSuccess else { throw KeyError.unavailable }
+        return true
+    }
+
+    // For the publisher only. Never interpolate into diagnostics or view state.
+    func readKey() throws -> Data {
+        var request = query
+        request[kSecReturnData as String] = true
+        var result: CFTypeRef?
+        guard SecItemCopyMatching(request as CFDictionary, &result) == errSecSuccess,
+              let bytes = result as? Data, !bytes.isEmpty else { throw KeyError.unavailable }
+        return bytes
+    }
+
+    enum KeyError: Error { case unavailable, invalid }
+
+    func save(_ input: String) throws {
+        let key = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty, !key.contains("://"), !key.contains(where: { $0.isWhitespace }) else {
+            throw KeyError.invalid
+        }
+        let values: [String: Any] = [
+            kSecValueData as String: Data(key.utf8),
+            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        ]
+        var status = SecItemUpdate(query as CFDictionary, values as CFDictionary)
+        if status == errSecItemNotFound {
+            let item = query.merging(values) { _, new in new }
+            status = SecItemAdd(item as CFDictionary, nil)
+        }
+        guard status == errSecSuccess else { throw KeyError.unavailable }
+    }
+
+    func remove() throws {
+        let status = SecItemDelete(query as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            throw KeyError.unavailable
+        }
+    }
+}
+
+private struct StreamingSettings: View {
+    var body: some View {
+        Form {
+            Section {
+                Text("Save keys on this iPhone for future broadcasts. Live video is not available in this build.")
+            }
+            ForEach(StreamDestination.allCases, id: \.rawValue) { destination in
+                StreamKeySection(destination: destination)
+            }
+        }
+        .navigationTitle("Stream keys")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+private struct StreamKeySection: View {
+    let destination: StreamDestination
+    @Environment(\.scenePhase) private var phase
+    @State private var draft = ""
+    @State private var saved: Bool?
+    @State private var notice = ""
+    @State private var confirming = false
+
+    var body: some View {
+        Section(destination.rawValue) {
+            Text(destination.server).font(.caption).foregroundStyle(.secondary)
+            Text(saved == true ? "Saved on this iPhone" : saved == false ? "No key saved" : "Key status unavailable")
+            SecureField("Paste stream key", text: $draft)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            Button(saved == true ? "Replace key" : "Save key") {
+                do {
+                    try destination.save(draft)
+                    draft = ""
+                    saved = true
+                    notice = "Key saved. Connection untested."
+                } catch StreamDestination.KeyError.invalid {
+                    notice = "Enter only the key, without spaces or a server address."
+                } catch {
+                    notice = "Could not save the key. Unlock your iPhone and try again."
+                }
+            }
+            .disabled(draft.isEmpty || saved == nil)
+            if saved == true {
+                Button("Remove key", role: .destructive) { confirming = true }
+                    .confirmationDialog("Remove the \(destination.rawValue) key from this iPhone?",
+                                        isPresented: $confirming, titleVisibility: .visible) {
+                        Button("Remove from iPhone", role: .destructive) {
+                            do {
+                                try destination.remove()
+                                draft = ""
+                                saved = false
+                                notice = "Removed from this iPhone."
+                            } catch { notice = "Could not remove the key. Try again." }
+                        }
+                    }
+            }
+            if !notice.isEmpty { Text(notice).font(.footnote) }
+        }
+        .onAppear { saved = try? destination.hasKey() }
+        .onDisappear { draft = "" }
+        .onChange(of: phase) { _, next in
+            if next == .background { draft = "" }
+            if next == .active { saved = try? destination.hasKey() }
         }
     }
 }
