@@ -151,13 +151,8 @@ struct ContentView: View {
                     }
             }
         }
-        .alert(
-            "Hockey AI",
-            isPresented: $showAIInfo
-        ) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text("Hockey-specific AI and RinkScan are not active yet. Apple tracking and manual mode are available.")
+        .sheet(isPresented: $showAIInfo) {
+            GimbalPanel(dock: dock, camera: camera)
         }
         .task {
             UIApplication.shared.isIdleTimerDisabled = true
@@ -169,7 +164,7 @@ struct ContentView: View {
             UIApplication.shared.isIdleTimerDisabled = false
 
             Task {
-                await dock.stop()
+                await dock.halt()
             }
         }
         .onChange(of: scenePhase) { _, phase in
@@ -187,7 +182,7 @@ struct ContentView: View {
                 board.stopClock()
 
                 Task {
-                    await dock.stop()
+                    await dock.halt()
                 }
             }
         }
@@ -204,7 +199,7 @@ struct ContentView: View {
             .accessibilityHint("Switch between rear and front cameras")
             .disabled(cameraBusy || camera.configuring)
             Label(
-                dock.isConnected ? "Gimbal" : "No gimbal",
+                dock.follows ? dock.status : dock.isConnected ? "Gimbal" : "No gimbal",
                 systemImage: dock.isConnected
                     ? "checkmark.circle.fill"
                     : "exclamationmark.circle"
@@ -324,70 +319,18 @@ struct ContentView: View {
     }
 
     private var trackingMenu: some View {
-        Menu {
-            Button {
-                showAIInfo = true
-            } label: {
-                Label(
-                    "Hockey AI - Coming Soon",
-                    systemImage: "brain"
-                )
+        HStack(spacing: 6) {
+            Button { showAIInfo = true } label: {
+                Label(!dock.isConnected ? "CONNECT" : dock.follows ? "FOLLOW" : dock.isSystemTracking ? "APPLE AUTO" : "MANUAL", systemImage: "scope")
+                    .font(.caption.bold()).foregroundStyle(.white).padding(12)
+                    .background(.black.opacity(0.75), in: Capsule())
             }
-
-            Button {
-                Task {
-                    await dock.setSystemTracking(true)
+            if dock.follows {
+                Button { Task { await dock.halt() } } label: {
+                    Label("Stop tracking", systemImage: "stop.fill").labelStyle(.iconOnly)
+                        .foregroundStyle(.white).padding(14).background(.red, in: Circle())
                 }
-            } label: {
-                Label(
-                    "Apple Tracking",
-                    systemImage: "person.crop.rectangle"
-                )
             }
-
-            Button {
-                Task {
-                    await dock.setSystemTracking(false)
-                    await dock.stop()
-                }
-            } label: {
-                Label(
-                    "Manual / Override",
-                    systemImage: "hand.raised"
-                )
-            }
-
-            Button {
-                dock.startMonitoring()
-            } label: {
-                Label(
-                    "Reconnect Gimbal",
-                    systemImage: "arrow.clockwise"
-                )
-            }
-        } label: {
-            HStack(spacing: 6) {
-                Image(
-                    systemName: dock.isSystemTracking
-                        ? "scope"
-                        : "hand.raised"
-                )
-
-                Text(
-                    !dock.isConnected
-                        ? "CONNECT"
-                        : dock.isSystemTracking
-                            ? "APPLE AUTO"
-                            : "MANUAL"
-                )
-            }
-            .font(.caption.bold())
-            .foregroundStyle(.white)
-            .padding(12)
-            .background(
-                Color.black.opacity(0.75),
-                in: Capsule()
-            )
         }
     }
 
@@ -559,7 +502,7 @@ struct ContentView: View {
                     Button("Stop Gimbal Movement") {
                         Task {
                             await dock.setSystemTracking(false)
-                            await dock.stop()
+                            await dock.halt()
                         }
                     }
                 }
@@ -805,5 +748,65 @@ private struct StreamKeySection: View {
             if next == .background { draft = "" }
             if next == .active { saved = try? destination.hasKey() }
         }
+    }
+}
+
+private struct GimbalPanel: View {
+    @ObservedObject var dock: DockController
+    @ObservedObject var camera: CameraController
+    @Environment(\.dismiss) private var dismiss
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("MOGO • DockKit") {
+                    Text(dock.status)
+                    if !dock.isConnected {
+                        Text("Power on the stand and pair your iPhone using DockKit. Mount the phone sideways.")
+                        Button("Reconnect") { dock.startMonitoring() }
+                    }
+                    Button("Follow player group • Beta") {
+                        Task {
+                            await dock.follow(camera)
+                            if dock.follows { dismiss() }
+                        }
+                    }.disabled(!dock.isConnected || dock.follows)
+                    Text("Use the rear camera in landscape. Start before recording. This follows clusters of people and can pick up spectators. It cannot detect the puck.")
+                        .font(.footnote)
+                    Button("Apple person tracking") { Task { await dock.setSystemTracking(true) } }
+                        .disabled(!dock.isConnected)
+                }
+                Section("Manual override") {
+                    HStack {
+                        nudge("left", -1, 0)
+                        nudge("up", 0, 1)
+                        nudge("down", 0, -1)
+                        nudge("right", 1, 0)
+                    }.buttonStyle(.bordered).disabled(!dock.isConnected)
+                    Text("Tap an arrow for a short movement. This turns off automatic tracking.").font(.footnote)
+                }
+                Section("Player tracking") {
+                    Slider(value: $dock.sensitivity, in: 0.4...1.8, step: 0.1) { Text("Sensitivity") }
+                    Text("Sensitivity \\(Int((dock.sensitivity * 100).rounded()))%")
+                    Toggle("Follow vertically", isOn: $dock.followTilt)
+                    Toggle("Reverse pan", isOn: $dock.reversePan)
+                    Toggle("Reverse tilt", isOn: $dock.reverseTilt)
+                }
+            }
+            .navigationTitle("Gimbal")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Stop", role: .destructive) {
+                        Task { await dock.setSystemTracking(false); await dock.halt() }
+                    }.disabled(!dock.isConnected)
+                }
+                ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+            }
+        }
+    }
+    private func nudge(_ name: String, _ x: Double, _ y: Double) -> some View {
+        Button { Task { await dock.nudge(x, y) } } label: {
+            Image(systemName: "arrow." + name).frame(maxWidth: .infinity, minHeight: 36)
+        }.accessibilityLabel("Move " + name)
     }
 }

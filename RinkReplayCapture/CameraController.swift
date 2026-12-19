@@ -8,6 +8,30 @@ final class CameraController: NSObject, ObservableObject,
     AVCaptureFileOutputRecordingDelegate {
 
     let session = AVCaptureSession()
+    let scout = PlayerScout()
+    private let scoutOutput = AVCaptureVideoDataOutput()
+
+    func prepareScout() async -> Bool {
+        let session = session, out = scoutOutput, scout = scout
+        guard !configuring, !isFinalizing else { return false }
+        let recording = isRecording
+        return await withCheckedContinuation { reply in
+            queue.async {
+                if session.outputs.contains(where: { $0 is AVCaptureVideoDataOutput }) {
+                    reply.resume(returning: true)
+                    return
+                }
+                guard !recording, session.canAddOutput(out) else {
+                    reply.resume(returning: false)
+                    return
+                }
+                session.beginConfiguration()
+                scout.attach(out, to: session)
+                session.commitConfiguration()
+                reply.resume(returning: true)
+            }
+        }
+    }
     private let movieOutput = AVCaptureMovieFileOutput()
     private let queue = DispatchQueue(label: "rink.camera")
 
@@ -38,6 +62,7 @@ final class CameraController: NSObject, ObservableObject,
 
     func orient(_ direction: AVCaptureVideoOrientation) {
         videoDirection = direction
+        scout.orient(direction)
         applyDirection()
     }
 
@@ -113,6 +138,7 @@ final class CameraController: NSObject, ObservableObject,
         let session = self.session
         let output = self.movieOutput
         let position = self.position
+        let analysis = scoutOutput, observer = scout
         let resolution = self.resolution
         let fps = self.frameRate
         let audio = self.audioEnabled
@@ -170,6 +196,9 @@ final class CameraController: NSObject, ObservableObject,
                 session.addOutput(output)
             }
 
+            if observer.enabled && !session.outputs.contains(where: { $0 === analysis }) && session.canAddOutput(analysis) {
+                observer.attach(analysis, to: session)
+            }
             let targetWidth: Int32 =
                 resolution == "4K" ? 3840 :
                 resolution == "1080p" ? 1920 : 1280
@@ -448,6 +477,8 @@ extension CameraController {
         guard !configuring, !isRecording, !isFinalizing, status == "Camera active" else { return false }
         let session = session, movie = movieOutput, direction = videoDirection
         guard direction == .landscapeLeft || direction == .landscapeRight else { return false }
+        let analysis = scoutOutput
+        feed.scout = scout
         status = "Connecting"
         let ok = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
             queue.async {
@@ -461,6 +492,7 @@ extension CameraController {
                         return size.width == 1280 && size.height == 720 &&
                             f.videoSupportedFrameRateRanges.contains { $0.minFrameRate <= 30 && $0.maxFrameRate >= 30 }
                     }) else { cont.resume(returning: false); return }
+                if session.outputs.contains(where: { $0 === analysis }) { session.removeOutput(analysis) }
                 if session.outputs.contains(where: { $0 === movie }) { session.removeOutput(movie) }
                 do {
                     try device.lockForConfiguration()
@@ -503,6 +535,7 @@ extension CameraController {
 }
 
 final class HockeyFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureAudioDataOutputSampleBufferDelegate, @unchecked Sendable {
+    var scout: PlayerScout?
     let video = AVCaptureVideoDataOutput()
     let audio = AVCaptureAudioDataOutput()
     let work = DispatchQueue(label: "hockey.media", qos: .userInitiated)
@@ -556,6 +589,7 @@ final class HockeyFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, 
     }
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sample: CMSampleBuffer, from connection: AVCaptureConnection) {
+        if output === video { scout?.submit(sample, rotated: true) }
         guard !targets.isEmpty, slots.wait(timeout: .now()) == .success else { return }
         let streams = Array(targets.values)
         if output === video {
@@ -718,5 +752,68 @@ final class LiveGame: ObservableObject {
         feed = nil
         active = false
         state = [:]
+    }
+}
+
+import Vision
+
+final class PlayerScout: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private let worker = DispatchQueue(label: "rink.vision", qos: .userInitiated)
+    private let samples = DispatchQueue(label: "rink.samples")
+    private var direction = AVCaptureVideoOrientation.portrait
+    private var busy = false
+    private var last = 0.0
+    typealias Handler = @MainActor @Sendable (CGPoint?, Int) -> Void
+    private var target: Handler?
+    var enabled: Bool { lock.withLock { target != nil } }
+    func listen(_ action: Handler?) { lock.withLock { target = action } }
+    func orient(_ next: AVCaptureVideoOrientation) { lock.withLock { direction = next } }
+
+    func attach(_ output: AVCaptureVideoDataOutput, to session: AVCaptureSession) {
+        output.alwaysDiscardsLateVideoFrames = true
+        output.setSampleBufferDelegate(self, queue: samples)
+        session.addOutput(output)
+        if let link = output.connection(with: .video), link.isVideoOrientationSupported {
+            link.videoOrientation = .landscapeRight
+        }
+    }
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        submit(sampleBuffer, rotated: false)
+    }
+    func submit(_ sample: CMSampleBuffer, rotated: Bool) {
+        let now = ProcessInfo.processInfo.systemUptime
+        lock.lock()
+        guard let action = target, !busy, now - last >= 0.15,
+              let pixel = CMSampleBufferGetImageBuffer(sample) else { lock.unlock(); return }
+        busy = true
+        last = now
+        let pose = direction
+        lock.unlock()
+        worker.async { [self] in
+            defer { lock.withLock { busy = false } }
+            guard pose == .landscapeRight || pose == .landscapeLeft else {
+                Task { @MainActor in action(nil, -1) }
+                return
+            }
+            let request = VNDetectHumanRectanglesRequest()
+            request.upperBodyOnly = false
+            let handler = VNImageRequestHandler(cvPixelBuffer: pixel, orientation: rotated || pose == .landscapeRight ? .up : .down, options: [:])
+            do { try handler.perform([request]) }
+            catch { Task { @MainActor in action(nil, -2) }; return }
+            guard ProcessInfo.processInfo.systemUptime - now < 0.55 else { return }
+            let boxes = (request.results ?? []).filter { $0.confidence >= 0.45 }.map { $0.boundingBox }.filter {
+                $0.height > 0.045 && $0.height < 0.82 && $0.midY > 0.10 && $0.midY < 0.88
+            }
+            // Favor nearby groups over isolated spectators or goalies.
+            let groups = boxes.map { anchor in boxes.filter {
+                abs($0.midX - anchor.midX) < 0.24 && abs($0.midY - anchor.midY) < 0.22
+            } }
+            let group = groups.max { $0.count < $1.count } ?? []
+            let center: CGPoint? = group.isEmpty ? nil : CGPoint(
+                x: group.reduce(CGFloat.zero) { $0 + $1.midX } / CGFloat(group.count),
+                y: group.reduce(CGFloat.zero) { $0 + $1.midY } / CGFloat(group.count))
+            Task { @MainActor in action(center, group.count) }
+        }
     }
 }
