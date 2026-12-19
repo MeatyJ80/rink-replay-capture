@@ -44,6 +44,7 @@ workflows:
                   INFOPLIST_KEY_UISupportedInterfaceOrientations: "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
                   INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
                   SWIFT_VERSION: "5.0"
+                  INFOPLIST_KEY_NSMotionUsageDescription: "Keep rink boundaries aligned as the phone pans."
                   INFOPLIST_KEY_NSCameraUsageDescription: "Record hockey games and control the gimbal."
                   INFOPLIST_KEY_NSMicrophoneUsageDescription: "Record hockey game audio."
                   INFOPLIST_KEY_UIFileSharingEnabled: YES
@@ -121,6 +122,7 @@ workflows:
                   INFOPLIST_KEY_UISupportedInterfaceOrientations: "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
                   INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
                   SWIFT_VERSION: "5.0"
+                  INFOPLIST_KEY_NSMotionUsageDescription: "Keep rink boundaries aligned as the phone pans."
                   INFOPLIST_KEY_NSCameraUsageDescription: "Record hockey games and control the gimbal."
                   INFOPLIST_KEY_NSMicrophoneUsageDescription: "Record hockey game audio."
                   INFOPLIST_KEY_UIFileSharingEnabled: YES
