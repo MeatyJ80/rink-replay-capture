@@ -24,6 +24,41 @@ final class CameraController: NSObject, ObservableObject,
     @Published var minimumZoom: CGFloat = 1.0
     @Published var maximumZoom: CGFloat = 10.0
 
+    private weak var preview: AVCaptureVideoPreviewLayer?
+    private var activeDevice: AVCaptureDevice?
+    private var rotation: AVCaptureDevice.RotationCoordinator?
+    private var rotationObservation: NSKeyValueObservation?
+
+    func attachPreview(_ layer: AVCaptureVideoPreviewLayer) {
+        preview = layer
+        configureRotation()
+    }
+
+    private func configureRotation() {
+        rotationObservation = nil
+        rotation = nil
+        guard let preview, let activeDevice else { return }
+        let coordinator = AVCaptureDevice.RotationCoordinator(
+            device: activeDevice, previewLayer: preview
+        )
+        rotation = coordinator
+        rotationObservation = coordinator.observe(
+            \.videoRotationAngleForHorizonLevelPreview, options: [.initial, .new]
+        ) { [weak self] _, _ in
+            Task { @MainActor in self?.updatePreviewAngle() }
+        }
+    }
+
+    private func updatePreviewAngle() {
+        guard let angle = rotation?.videoRotationAngleForHorizonLevelPreview,
+              let connection = preview?.connection,
+              connection.isVideoRotationAngleSupported(angle) else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        connection.videoRotationAngle = angle
+        CATransaction.commit()
+    }
+
     func setZoom(_ requested: CGFloat) {
         let session = self.session
 
@@ -196,6 +231,8 @@ final class CameraController: NSObject, ObservableObject,
             }
 
             Task { @MainActor in
+                self.activeDevice = device
+                self.configureRotation()
                 self.actualQuality = quality
                 self.status = "Camera active"
             }
@@ -235,6 +272,8 @@ final class CameraController: NSObject, ObservableObject,
 
         let url = documents.appendingPathComponent(filename)
 
+        // Keep a single orientation for each movie, even when the preview rotates.
+        let captureAngle = rotation?.videoRotationAngleForHorizonLevelCapture
         isRecording = true
         elapsedTime = 0
         status = "Starting recording"
@@ -251,6 +290,9 @@ final class CameraController: NSObject, ObservableObject,
                 return
             }
 
+            if let captureAngle, connection.isVideoRotationAngleSupported(captureAngle) {
+                connection.videoRotationAngle = captureAngle
+            }
             output.startRecording(
                 to: url,
                 recordingDelegate: self
@@ -366,12 +408,13 @@ final class CameraPreviewView: UIView {
 }
 
 struct CameraPreview: UIViewRepresentable {
-    let session: AVCaptureSession
+    let camera: CameraController
 
     func makeUIView(context: Context) -> CameraPreviewView {
         let view = CameraPreviewView()
-        view.previewLayer.session = session
-        view.previewLayer.videoGravity = .resizeAspect
+        view.previewLayer.session = camera.session
+        view.previewLayer.videoGravity = .resizeAspectFill
+        camera.attachPreview(view.previewLayer)
         return view
     }
 

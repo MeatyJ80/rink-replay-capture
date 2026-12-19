@@ -40,7 +40,7 @@ struct ContentView: View {
             ZStack {
                 Color.black.ignoresSafeArea()
 
-                CameraPreview(session: camera.session)
+                CameraPreview(camera: camera)
                     .ignoresSafeArea()
                     .contentShape(Rectangle())
                     .gesture(
@@ -198,7 +198,7 @@ struct ContentView: View {
                 trackingMenu
 
                 controlButton(
-                    "scoreboard",
+                    "number.square.fill",
                     title: "Score"
                 ) {
                     showScoreSettings = true
@@ -239,7 +239,7 @@ struct ContentView: View {
 
             HStack(spacing: 24) {
                 controlButton(
-                    "scoreboard",
+                    "number.square.fill",
                     title: "Score"
                 ) {
                     showScoreSettings = true
@@ -317,7 +317,7 @@ struct ContentView: View {
 
                 Text(
                     !dock.isConnected
-                        ? "NO GIMBAL"
+                        ? "CONNECT"
                         : dock.isSystemTracking
                             ? "APPLE AUTO"
                             : "MANUAL"
