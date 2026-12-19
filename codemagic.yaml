@@ -34,8 +34,14 @@ workflows:
                   product: RTMPHaishinKit
               sources:
                 - RinkReplayCapture
+              info:
+                path: RinkInfo.plist
+                properties:
+                  NSBonjourServices: ["_rink-bench._tcp", "_rink-bench._udp"]
+                  NSLocalNetworkUsageDescription: "Pair your iPad to view the game camera and control Rink Replay."
               settings:
                 base:
+                  TARGETED_DEVICE_FAMILY: "1,2"
                   PRODUCT_BUNDLE_IDENTIFIER: com.eizley.rinkreplaycapture
                   GENERATE_INFOPLIST_FILE: YES
                   ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
@@ -53,6 +59,7 @@ workflows:
                   CURRENT_PROJECT_VERSION: "3"
           EOF
           xcodegen generate
+          plutil -lint RinkInfo.plist || exit 1
       - name: Compile iOS prototype
         script: |
           xcodebuild \
@@ -112,8 +119,14 @@ workflows:
                   product: RTMPHaishinKit
               sources:
                 - RinkReplayCapture
+              info:
+                path: RinkInfo.plist
+                properties:
+                  NSBonjourServices: ["_rink-bench._tcp", "_rink-bench._udp"]
+                  NSLocalNetworkUsageDescription: "Pair your iPad to view the game camera and control Rink Replay."
               settings:
                 base:
+                  TARGETED_DEVICE_FAMILY: "1,2"
                   PRODUCT_BUNDLE_IDENTIFIER: com.eizley.rinkreplaycapture.BT87TVJ4R5
                   GENERATE_INFOPLIST_FILE: YES
                   ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
@@ -132,6 +145,7 @@ workflows:
                   CURRENT_PROJECT_VERSION: "1"
           EOF
           xcodegen generate
+          plutil -lint RinkInfo.plist || exit 1
       - name: Apply distribution profiles and build number
         script: |
           xcode-project use-profiles
