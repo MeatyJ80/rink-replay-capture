@@ -60,7 +60,7 @@ workflows:
     environment:
       ios_signing:
         distribution_type: app_store
-        bundle_identifier: com.eizley.rinkreplaycapture
+        bundle_identifier: com.eizley.rinkreplaycapture.BT87TVJ4R5
       xcode: latest
     scripts:
       - name: Install XcodeGen
@@ -80,7 +80,7 @@ workflows:
                 - RinkReplayCapture
               settings:
                 base:
-                  PRODUCT_BUNDLE_IDENTIFIER: com.eizley.rinkreplaycapture
+                  PRODUCT_BUNDLE_IDENTIFIER: com.eizley.rinkreplaycapture.BT87TVJ4R5
                   GENERATE_INFOPLIST_FILE: YES
                   SWIFT_VERSION: "5.0"
                   INFOPLIST_KEY_NSCameraUsageDescription: "Record hockey games and control the gimbal."
