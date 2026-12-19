@@ -13,6 +13,7 @@ struct ContentView: View {
     @State private var showControls = true
     @State private var showSettings = false
     @State private var showScoreSettings = false
+    @StateObject private var live = LiveGame()
     @State private var showLiveInfo = false
     @State private var showAIInfo = false
     @State private var zoomStart: CGFloat = 1
@@ -37,7 +38,7 @@ struct ContentView: View {
     }
 
     private var cameraBusy: Bool {
-        camera.isRecording || camera.isFinalizing
+        camera.isRecording || camera.isFinalizing || live.active
     }
 
     private var recordingTime: String {
@@ -125,6 +126,12 @@ struct ContentView: View {
             set: { if !$0 { camera.lensError = nil } })) {
             Button("OK", role: .cancel) { camera.lensError = nil }
         } message: { Text(camera.lensError ?? "") }
+        .onReceive(board.objectWillChange) { _ in
+            if live.active { Task { @MainActor in live.draw(board) } }
+        }
+        .alert("Live broadcast", isPresented: Binding(get: { live.issue != nil && !showLiveInfo }, set: { if !$0 { live.issue = nil } })) {
+            Button("OK") { live.issue = nil }
+        } message: { Text(live.issue ?? "") }
         .preferredColorScheme(.dark)
         .statusBarHidden(true)
         .persistentSystemOverlays(.hidden)
@@ -136,7 +143,7 @@ struct ContentView: View {
         }
         .sheet(isPresented: $showLiveInfo) {
             NavigationStack {
-                StreamingSettings()
+                StreamingSettings(live: live, camera: camera, board: board)
                     .toolbar {
                         ToolbarItem(placement: .confirmationAction) {
                             Button("Done") { showLiveInfo = false }
@@ -170,11 +177,12 @@ struct ContentView: View {
                 UIApplication.shared.isIdleTimerDisabled = true
 
                 Task {
-                    await camera.start()
+                    if !live.active { await camera.start() }
                     dock.startMonitoring()
                 }
             } else if phase == .background {
                 UIApplication.shared.isIdleTimerDisabled = false
+                live.stop(background: true)
                 camera.stop()
                 board.stopClock()
 
@@ -223,9 +231,15 @@ struct ContentView: View {
 
             Spacer(minLength: 4)
 
-            Text(camera.actualQuality)
+            if live.active {
+                Button { live.stop() } label: {
+                    Text(live.summary + "  ■ STOP").padding(8).background(Color.red, in: Capsule())
+                }
+            } else {
+                Text(camera.actualQuality)
                 .lineLimit(1)
                 .minimumScaleFactor(0.5)
+            }
         }
         .font(.caption2.bold())
         .foregroundStyle(.white)
@@ -267,7 +281,7 @@ struct ContentView: View {
 
                 controlButton(
                     "dot.radiowaves.left.and.right",
-                    title: "Live"
+                    title: live.active ? "On Air" : "Live"
                 ) {
                     showLiveInfo = true
                 }
@@ -300,7 +314,7 @@ struct ContentView: View {
 
                 controlButton(
                     "dot.radiowaves.left.and.right",
-                    title: "Live"
+                    title: live.active ? "On Air" : "Live"
                 ) {
                     showLiveInfo = true
                 }
@@ -453,7 +467,7 @@ struct ContentView: View {
         }
         .buttonStyle(.plain)
         .disabled(
-            camera.isFinalizing ||
+            live.active || camera.isFinalizing ||
             (!camera.isRecording &&
              camera.status != "Camera active")
         )
@@ -486,7 +500,7 @@ struct ContentView: View {
         NavigationStack {
             Form {
                 Section("Live") {
-                    NavigationLink("Stream keys") { StreamingSettings() }
+                    NavigationLink("Live broadcast") { StreamingSettings(live: live, camera: camera, board: board) }
                 }
 
                 Section("Recording") {
@@ -576,7 +590,7 @@ struct ContentView: View {
                     )
 
                     Label(
-                        "RTMP Streaming - Planned",
+                        "Live broadcast • 720p30",
                         systemImage: "antenna.radiowaves.left.and.right"
                     )
 
@@ -611,7 +625,7 @@ enum StreamDestination: String, CaseIterable {
 
     var server: String {
         switch self {
-        case .twitch: return "rtmp://live.twitch.tv/app"
+        case .twitch: return "rtmps://ingest.global-contribute.live-video.net:443/app"
         case .youtube: return "rtmps://a.rtmps.youtube.com:443/live2"
         }
     }
@@ -670,16 +684,48 @@ enum StreamDestination: String, CaseIterable {
 }
 
 private struct StreamingSettings: View {
+    @ObservedObject var live: LiveGame
+    @ObservedObject var camera: CameraController
+    @ObservedObject var board: ScoreboardController
+    @State private var confirm = false
+    @Environment(\.dismiss) private var dismiss
+
+    private var destinations: String {
+        StreamDestination.allCases.filter { live.selected.contains($0) }.map(\.rawValue).joined(separator: " and ")
+    }
     var body: some View {
         Form {
-            Section {
-                Text("Save keys on this iPhone for future broadcasts. Live video is not available in this build.")
+            Section("Destinations") {
+                ForEach(StreamDestination.allCases, id: \.rawValue) { service in
+                    Toggle(service.rawValue, isOn: Binding(get: { live.selected.contains(service) }, set: { enabled in
+                        if enabled { live.selected.insert(service) } else { live.selected.remove(service) }
+                    })).disabled(live.active)
+                }
+                if live.active {
+                    Text(live.summary)
+                    Button("Stop broadcast", role: .destructive) { live.stop() }
+                } else {
+                    Text("Landscape • 720p at 30 fps • Microphone on. Hold the phone sideways before starting. Local recording is unavailable during streaming. Keep this app open.")
+                        .font(.footnote)
+                    Toggle("Show scoreboard on stream", isOn: $board.showScoreboard)
+                    Button("Go Live") { confirm = true }
+                        .disabled(live.selected.isEmpty || camera.isRecording || camera.isFinalizing || camera.configuring)
+                    if camera.isRecording { Text("Stop recording first.") }
+                    if let issue = live.issue { Text(issue).foregroundStyle(.orange) }
+                }
+            }
+            .confirmationDialog("Broadcast camera and microphone to \(destinations)?", isPresented: $confirm, titleVisibility: .visible) {
+                Button("Start on \(destinations)", role: .destructive) {
+                    live.start(camera, board: board)
+                    if live.active { dismiss() }
+                }
+                Button("Cancel", role: .cancel) {}
             }
             ForEach(StreamDestination.allCases, id: \.rawValue) { destination in
-                StreamKeySection(destination: destination)
+                StreamKeySection(destination: destination).disabled(live.active)
             }
         }
-        .navigationTitle("Stream keys")
+        .navigationTitle("Live broadcast")
         .navigationBarTitleDisplayMode(.inline)
     }
 }

@@ -1,4 +1,5 @@
 import SwiftUI
+import CoreImage
 import AVFoundation
 import UIKit
 
@@ -434,5 +435,287 @@ struct CameraPreview: UIViewRepresentable {
         context: Context
     ) {
         camera.orient(direction)
+    }
+}
+
+import HaishinKit
+import VideoToolbox
+
+// Live mode replaces the local movie output, then restores the recording configuration.
+extension CameraController {
+    func installLive(_ feed: HockeyFeed) async -> Bool {
+        guard !configuring, !isRecording, !isFinalizing, status == "Camera active" else { return false }
+        let session = session, movie = movieOutput, direction = videoDirection
+        guard direction == .landscapeLeft || direction == .landscapeRight else { return false }
+        status = "Connecting"
+        let ok = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+            queue.async {
+                session.beginConfiguration()
+                defer { session.commitConfiguration() }
+                guard let device = session.inputs.compactMap({ $0 as? AVCaptureDeviceInput })
+                    .first(where: { $0.device.hasMediaType(.video) })?.device,
+                    session.inputs.contains(where: { ($0 as? AVCaptureDeviceInput)?.device.hasMediaType(.audio) == true }),
+                    let format = device.formats.first(where: { f in
+                        let size = CMVideoFormatDescriptionGetDimensions(f.formatDescription)
+                        return size.width == 1280 && size.height == 720 &&
+                            f.videoSupportedFrameRateRanges.contains { $0.minFrameRate <= 30 && $0.maxFrameRate >= 30 }
+                    }) else { cont.resume(returning: false); return }
+                if session.outputs.contains(where: { $0 === movie }) { session.removeOutput(movie) }
+                do {
+                    try device.lockForConfiguration()
+                    device.activeFormat = format
+                    device.activeVideoMinFrameDuration = CMTime(value: 1, timescale: 30)
+                    device.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: 30)
+                    device.unlockForConfiguration()
+                } catch { cont.resume(returning: false); return }
+                for output in [feed.video as AVCaptureOutput, feed.audio as AVCaptureOutput] {
+                    guard session.canAddOutput(output) else { cont.resume(returning: false); return }
+                    session.addOutput(output)
+                }
+                guard let link = feed.video.connection(with: .video), link.isVideoOrientationSupported
+                    else { cont.resume(returning: false); return }
+                link.videoOrientation = direction
+                feed.video.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+                feed.video.alwaysDiscardsLateVideoFrames = true
+                feed.video.setSampleBufferDelegate(feed, queue: feed.work)
+                feed.audio.setSampleBufferDelegate(feed, queue: feed.work)
+                cont.resume(returning: true)
+            }
+        }
+        applyDirection()
+        return ok
+    }
+
+    func restoreMovie(_ feed: HockeyFeed, background: Bool) {
+        let session = session
+        queue.async {
+            feed.video.setSampleBufferDelegate(nil, queue: nil)
+            feed.audio.setSampleBufferDelegate(nil, queue: nil)
+            session.beginConfiguration()
+            for output in session.outputs where output === feed.video || output === feed.audio {
+                session.removeOutput(output)
+            }
+            session.commitConfiguration()
+        }
+        if !background { configure() }
+    }
+}
+
+final class HockeyFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureAudioDataOutputSampleBufferDelegate, @unchecked Sendable {
+    let video = AVCaptureVideoDataOutput()
+    let audio = AVCaptureAudioDataOutput()
+    let work = DispatchQueue(label: "hockey.media", qos: .userInitiated)
+    private var targets = [StreamDestination: RTMPStream]()
+    private var graphic: CGImage?
+    private let slots = DispatchSemaphore(value: 4)
+    private let ci = CIContext(options: [.cacheIntermediates: false])
+    private var pool: CVPixelBufferPool?
+    private var lastSound = Date.distantPast
+    private var lastPicture = Date.distantPast
+
+    func healthy() async -> Bool {
+        await withCheckedContinuation { c in
+            work.async { c.resume(returning: Date().timeIntervalSince(self.lastSound) < 4 && Date().timeIntervalSince(self.lastPicture) < 4) }
+        }
+    }
+
+    func route(_ service: StreamDestination, _ stream: RTMPStream?) {
+        work.async { self.targets[service] = stream }
+    }
+
+    func overlay(_ image: CGImage?) {
+        work.async { self.graphic = image }
+    }
+
+    private func compose(_ sample: CMSampleBuffer) -> CMSampleBuffer? {
+        guard let graphic else { return sample }
+        guard let source = sample.imageBuffer else { return nil }
+        if pool == nil {
+            let props: [String: Any] = [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey as String: 1280, kCVPixelBufferHeightKey as String: 720,
+                kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()
+            ]
+            CVPixelBufferPoolCreate(nil, nil, props as CFDictionary, &pool)
+        }
+        var dest: CVPixelBuffer?
+        guard let pool, CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(nil, pool,
+            [kCVPixelBufferPoolAllocationThresholdKey as String: 12] as CFDictionary, &dest) == 0,
+            let dest else { return nil }
+        let layer = CIImage(cgImage: graphic).transformed(by: CGAffineTransform(translationX: 0, y: 720 - CGFloat(graphic.height)))
+        ci.render(layer.composited(over: CIImage(cvPixelBuffer: source)), to: dest)
+        var desc: CMVideoFormatDescription?
+        CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: dest, formatDescriptionOut: &desc)
+        guard let desc else { return nil }
+        var timing = CMSampleTimingInfo(duration: sample.duration, presentationTimeStamp: sample.presentationTimeStamp, decodeTimeStamp: .invalid)
+        var result: CMSampleBuffer?
+        CMSampleBufferCreateReadyWithImageBuffer(allocator: nil, imageBuffer: dest, formatDescription: desc,
+            sampleTiming: &timing, sampleBufferOut: &result)
+        return result
+    }
+
+    func captureOutput(_ output: AVCaptureOutput, didOutput sample: CMSampleBuffer, from connection: AVCaptureConnection) {
+        guard !targets.isEmpty, slots.wait(timeout: .now()) == .success else { return }
+        let streams = Array(targets.values)
+        if output === video {
+            guard let frame = compose(sample) else { slots.signal(); return }
+            lastPicture = Date()
+            Task { [slots] in
+                defer { slots.signal() }
+                for stream in streams { await stream.append(frame) }
+            }
+        } else {
+            let count = AVAudioFrameCount(sample.numSamples)
+            guard let desc = sample.formatDescription, let fmt = AVAudioFormat(cmAudioFormatDescription: desc) as AVAudioFormat?,
+                  let pcm = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: count)
+                else { slots.signal(); return }
+            pcm.frameLength = count
+            guard CMSampleBufferCopyPCMDataIntoAudioBufferList(sample, at: 0, frameCount: Int32(count),
+                into: pcm.mutableAudioBufferList) == noErr else { slots.signal(); return }
+            let pts = sample.presentationTimeStamp
+            let time = AVAudioTime(hostTime: AVAudioTime.hostTime(forSeconds: pts.seconds),
+                sampleTime: CMTimeConvertScale(pts, timescale: Int32(fmt.sampleRate), method: .default).value, atRate: fmt.sampleRate)
+            lastSound = Date()
+            Task { [slots] in
+                defer { slots.signal() }
+                for stream in streams { await stream.append(pcm, when: time) }
+            }
+        }
+    }
+}
+
+@MainActor
+final class LiveGame: ObservableObject {
+    @Published var selected = Set<StreamDestination>()
+    @Published private(set) var state = [StreamDestination: String]()
+    @Published private(set) var active = false
+    @Published var issue: String?
+    private var feed: HockeyFeed?
+    private var jobs: [Task<Void, Never>] = []
+    private var generation = UUID()
+    private weak var camera: CameraController?
+    var summary: String {
+        StreamDestination.allCases.compactMap { service in
+            state[service].map { "\(service == .twitch ? "TW" : "YT") \($0)" }
+        }.joined(separator: " · ")
+    }
+
+    func draw(_ b: ScoreboardController) {
+        guard let feed else { return }
+        guard b.showScoreboard else { feed.overlay(nil); return }
+        let renderer = ImageRenderer(content:
+            HStack(spacing: 6) {
+                TeamScoreBox(team: b.home, score: b.homeScore, homeTeam: true, showLogo: b.showLogos)
+                VStack {
+                    if b.showClock { Text(b.clockText).monospacedDigit() }
+                    Text("P \(b.period)").font(.caption.bold())
+                }.foregroundStyle(.white).padding(6).background(.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 7))
+                TeamScoreBox(team: b.away, score: b.awayScore, homeTeam: false, showLogo: b.showLogos)
+            }.opacity(b.opacity).frame(width: 640, height: 70)
+        )
+        renderer.scale = 2
+        feed.overlay(renderer.cgImage)
+    }
+
+    func start(_ camera: CameraController, board: ScoreboardController) {
+        guard !active, !selected.isEmpty else { return }
+        guard camera.audioEnabled, AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
+            issue = "Enable Record audio in Settings and allow microphone access first."
+            return
+        }
+        guard selected.allSatisfy({ (try? $0.hasKey()) == true }) else {
+            issue = "Save a key for every selected destination first."
+            return
+        }
+        let source = HockeyFeed()
+        let token = UUID()
+        generation = token
+        self.camera = camera
+        self.feed = source
+        active = true
+        issue = nil
+        state = Dictionary(uniqueKeysWithValues: selected.map { ($0, "Starting") })
+        draw(board)
+        jobs.append(Task {
+            let ok = await camera.installLive(source)
+            guard token == generation else { return }
+            guard ok else {
+                stop()
+                issue = "Start in landscape with the camera ready and microphone enabled. This mode requires 720p at 30 fps."
+                return
+            }
+            for service in selected {
+                jobs.append(Task { await self.send(service, feed: source, token: token) })
+            }
+        })
+    }
+
+    private func send(_ service: StreamDestination, feed: HockeyFeed, token: UUID) async {
+        guard generation == token else { return }
+        let connection = RTMPConnection()
+        let stream = RTMPStream(connection: connection)
+        state[service] = "Connecting"
+        do {
+            guard let key = String(data: try service.readKey(), encoding: .utf8), !key.isEmpty else {
+                throw StreamDestination.KeyError.invalid
+            }
+            var video = await stream.videoSettings
+            video.videoSize = CGSize(width: 1280, height: 720)
+            video.bitRate = 3_500_000
+            video.maxKeyFrameIntervalDuration = 2
+            video.allowFrameReordering = false
+            await stream.setVideoSettings(video)
+            var audio = await stream.audioSettings
+            audio.bitRate = 96_000
+            await stream.setAudioSettings(audio)
+            try Task.checkCancellation()
+            _ = try await connection.connect(service.server)
+            try Task.checkCancellation()
+            _ = try await stream.publish(key)
+            try Task.checkCancellation()
+            feed.route(service, stream)
+            state[service] = "Sending"
+            var stalled = 0
+            while !Task.isCancelled {
+                try await Task.sleep(nanoseconds: 2_000_000_000)
+                guard await connection.connected, await stream.readyState == .publishing else { break }
+                let frames = await stream.currentFPS
+                let healthy = await feed.healthy()
+                guard token == generation else { break }
+                if healthy && frames > 0 {
+                    stalled = 0
+                    state[service] = "LIVE"
+                } else {
+                    stalled += 1
+                    if stalled >= 5 { break }
+                }
+            }
+        } catch { /* Never expose server replies, URLs or keys in the UI. */ }
+        feed.route(service, nil)
+        if token == generation {
+            state[service] = "Failed"
+            if state.values.allSatisfy({ $0 == "Failed" }) {
+                stop()
+                issue = "Broadcast stopped. Check your keys, channel permissions, microphone and upload connection."
+            }
+        }
+        Task.detached {
+            _ = try? await stream.close()
+            try? await connection.close()
+        }
+    }
+
+    func stop(background: Bool = false) {
+        guard active else { return }
+        generation = UUID()
+        jobs.forEach { $0.cancel() }
+        jobs.removeAll()
+        if let feed {
+            for service in StreamDestination.allCases { feed.route(service, nil) }
+            camera?.restoreMovie(feed, background: background)
+        }
+        feed = nil
+        active = false
+        state = [:]
     }
 }
