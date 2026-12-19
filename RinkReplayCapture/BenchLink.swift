@@ -351,6 +351,7 @@ struct TabletHome: View {
             .onChange(of: phase) { _, value in if value == .background { link.close() } }
         }
     }
+    @State private var outline: CGRect?
     private var monitor: some View {
         Color.black.aspectRatio(16/9, contentMode: .fit)
             .overlay {
@@ -358,6 +359,10 @@ struct TabletHome: View {
                     ZStack {
                         if let frame = link.preview {
                             Image(uiImage: frame).resizable().scaledToFit().frame(width: box.size.width, height: box.size.height)
+                        }
+                        if let rect = outline {
+                            Rectangle().stroke(Color.mint,lineWidth:3).frame(width:rect.width,height:rect.height)
+                                .position(x:rect.midX,y:rect.midY)
                         }
                         if let area = info.area { AreaShade(points: area, draft: info.mapping) }
                         if info.mapping {
@@ -370,11 +375,23 @@ struct TabletHome: View {
                         }
                         if oldFrame { Text(stale ? "Waiting for phone status" : "Phone connected • waiting for video").padding().background(.black.opacity(0.7)) }
                     }.frame(width:box.size.width,height:box.size.height).clipped().contentShape(Rectangle())
-                        .onTapGesture { p in
-                            if info.mapping && info.step < 7 && !oldFrame && !stale && info.landscape {
-                                link.command("pin:\(info.step):\(p.x/box.size.width):\(1-p.y/box.size.height)")
+                        .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .local)
+                            .onChanged { v in
+                                if info.mapping && info.step <= 1 {
+                                    outline = CGRect(origin:v.startLocation,size:v.translation).standardized
+                                }
                             }
-                        }
+                            .onEnded { v in
+                                outline = nil
+                                guard info.mapping, info.step < 7, !oldFrame, !stale, info.landscape else { return }
+                                let a = v.startLocation, b = v.location
+                                let w = box.size.width, h = box.size.height
+                                guard w > 0, h > 0 else { return }
+                                let drag = info.step <= 1 && max(abs(a.x-b.x),abs(a.y-b.y)) > 18
+                                var fields = [drag ? "box" : "pin", String(info.step), String(Double(a.x/w)), String(Double(1-a.y/h))]
+                                if drag { fields += [String(Double(b.x/w)), String(Double(1-b.y/h))] }
+                                link.command(fields.joined(separator:":"))
+                            })
                 }
             }.clipShape(RoundedRectangle(cornerRadius:14))
     }
@@ -388,9 +405,9 @@ struct TabletHome: View {
                 Text(info.step < 7 ? "Tap " + IceMap.steps[info.step] + " on preview" : "Check pins and return to center ice").bold()
                 HStack { key("Undo","undo"); key("Cancel","cancel") }
                 if info.step == 0 { key("Find ice","suggest").disabled(oldFrame) }
-                if info.step == 4 { key("Save recording area","area") }
-                if info.step < 4 { Text("For a recording area, leave headroom and save after four corners.").font(.caption) }
-                if info.step == 7 { key("Use rink","accept") }
+                if info.step == 4 { key("Use 4 + arm Follow","area") }
+                if info.step < 4 { Text("Drag across the preview to draw a box, or tap four corners clockwise. Leave headroom.").font(.caption) }
+                if info.step == 7 { key("Use rink + arm Follow","accept") }
             } else {
                 Button { confirm = info.busy ? "Stop capture?" : info.start } label: {
                     Text(info.busy ? "Stop capture" : info.start).bold().frame(maxWidth:.infinity,minHeight:44)

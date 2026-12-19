@@ -873,7 +873,7 @@ final class LiveGame: ObservableObject {
                     return
                 }
                 if dock.isConnected {
-                    if !localOnly && dock.armNext && !dock.follows {
+                    if dock.armNext && !dock.follows {
                         jobs.append(Task {
                             guard self.generation == token, dock.armNext else { return }
                             await dock.follow(camera)
@@ -1215,7 +1215,7 @@ final class PlayerScout: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
             previousFeet = rays
             previousTime = now
             let moving = rays.indices.filter { i in
-                guard dt > 0, dt < 0.45,
+                guard dt > 0, dt < 0.55,
                       let distance = old.map({ simd_distance($0, rays[i]) }).min() else { return false }
                 return distance > max(0.008, 0.038 * dt) && distance < min(0.15, dt * 0.85)
             }
@@ -1226,10 +1226,10 @@ final class PlayerScout: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
             var bestPoint: CGPoint?
             var bestScore = -Double.infinity
             for i in moving {
-                let group = moving.filter { j in
+                let group = feet.indices.filter { j in
                     abs(feet[j].x - feet[i].x) < 0.24 && abs(feet[j].y - feet[i].y) < 0.22
                 }
-                guard group.count >= 2 else { continue }
+                guard group.count >= 2, group.contains(where: { $0 != i && moving.contains($0) }) || group.count >= 3 else { continue }
                 let n = CGFloat(group.count)
                 let aim = CGPoint(x: group.reduce(CGFloat.zero) { $0 + feet[$1].x } / n,
                                   y: group.reduce(CGFloat.zero) { $0 + feet[$1].y } / n)
@@ -1237,7 +1237,7 @@ final class PlayerScout: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
                 // Estimate horizontal flow after subtracting camera rotation.
                 var flow: [Double] = []
                 var used = Set<Int>()
-                for j in group {
+                for j in group where moving.contains(j) {
                     guard let k = old.indices.min(by: { simd_distance(old[$0],rays[j]) < simd_distance(old[$1],rays[j]) }),
                           used.insert(k).inserted else { continue }
                     let depth = simd_dot(old[k],surface.forward)
@@ -1245,7 +1245,7 @@ final class PlayerScout: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
                     let x = 0.5 + simd_dot(old[k],surface.right)/(2*surface.focal*depth)
                     flow.append((Double(feet[j].x)-x)/dt)
                 }
-                guard flow.count >= 2 else { continue }
+                guard flow.count >= 2 || (group.count >= 3 && flow.count == 1 && abs(flow[0]) > 0.075) else { continue }
                 let mean = flow.reduce(0,+)/Double(flow.count)
                 let aligned = Double(flow.filter { $0 * mean > 0 }.count)/Double(flow.count)
                 var score = Double(min(group.count, 3)) + 0.65*aligned - abs(Double(aim.x) - 0.5)
@@ -1493,16 +1493,30 @@ final class IceMap: @unchecked Sendable {
     fileprivate func trackingPlanes() -> [Ray]? {
         areaRequired ? planes(lock.withLock { region }) : nil
     }
-    func saveArea() -> Bool {
-        let ok = lock.withLock {
-            guard marks.count == 4, planes(marks).count == 4 else { return false }
-            region = marks
-            marks = backup
-            backup = []
-            return true
+    func saveRink() -> String? {
+        guard let v = view(), v.rate < 0.055, abs(v.right.z) < 0.25 else {
+            return "Hold still in landscape and try again"
         }
-        if ok { UserDefaults.standard.set(true, forKey: "rink.areaEnabled") }
-        return ok
+        let edges = Array(v.marks.prefix(4))
+        guard planes(edges).count == 4 else { return "Undo and mark corners clockwise from far left" }
+        var candidate = v.marks
+        if candidate.count == 4 {
+            let center = simd_normalize(edges.reduce(Ray.zero, +))
+            let left = simd_normalize(edges[0] + edges[3])
+            let right = simd_normalize(edges[1] + edges[2])
+            candidate += [center, left, right]
+        }
+        guard candidate.count == 7, limits(candidate, forward: candidate[4]) != nil else {
+            return "Check left and right marks around center ice"
+        }
+        guard limits(candidate, forward: v.forward) != nil else { return "Aim back at center ice and retry" }
+        lock.withLock {
+            region = edges
+            marks = candidate
+            backup = []
+        }
+        UserDefaults.standard.set(true, forKey: "rink.areaEnabled")
+        return nil
     }
     func visibleArea(draft: Bool = false) -> [CGPoint] {
         guard let v = view(), v.rate < 0.45, abs(v.right.z) < 0.35,
@@ -1586,12 +1600,16 @@ final class IceMap: @unchecked Sendable {
               abs(v.right.z) < 0.25, abs(v.forward.z) < 0.85,
               let sample = motion.deviceMotion,
               abs(ProcessInfo.processInfo.systemUptime - sample.timestamp) < 0.16 else { return nil }
-        let center = v.marks[4]
+        return limits(v.marks, forward: v.forward)
+    }
+    private func limits(_ points: [Ray], forward: Ray) -> (angle: Double, left: Double, right: Double)? {
+        guard points.count == 7 else { return nil }
+        let center = points[4]
         func azimuth(_ r: Ray) -> Double {
             atan2(center.y*r.x - center.x*r.y, center.x*r.x + center.y*r.y)
         }
-        let a = v.marks.map(azimuth)
-        let x = azimuth(v.forward)
+        let a = points.map(azimuth)
+        let x = azimuth(forward)
         guard a[0] < 0, a[3] < 0, a[1] > 0, a[2] > 0,
               a.allSatisfy({ abs($0) < 1.56 }) else { return nil }
         let left = max(a[5], max(a[0], a[3])) + 0.055
@@ -1603,7 +1621,7 @@ final class IceMap: @unchecked Sendable {
         lock.withLock { marks = backup; backup.removeAll() }
         if count == 0 && !areaRequired { motion.stopDeviceMotionUpdates() }
     }
-    func finishSetup() { lock.withLock { backup.removeAll() } }
+
     func projected() -> [CGPoint?] {
         guard let v = view(), v.focal > 0 else { return [] }
         return v.marks.map { r -> CGPoint? in
@@ -1614,11 +1632,23 @@ final class IceMap: @unchecked Sendable {
             return CGPoint(x: x, y: y)
         }
     }
+    func box(_ a: CGPoint, _ b: CGPoint) -> String? {
+        guard count <= 1 else { return "Undo to one corner before dragging" }
+        let l = max(0,min(a.x,b.x)), r = min(1,max(a.x,b.x))
+        let t = min(1,max(a.y,b.y)), bottom = max(0,min(a.y,b.y))
+        guard r-l >= 0.18, t-bottom >= 0.08 else { return "Drag a bigger box across the rink" }
+        guard let v = view(), v.rate < 0.10 else { return "Hold phone steady and drag again" }
+        let corners = [CGPoint(x:l,y:t), CGPoint(x:r,y:t), CGPoint(x:r,y:bottom), CGPoint(x:l,y:bottom)]
+        let rays = corners.map { v.ray($0) }
+        guard planes(rays).count == 4 else { return "Widen the box" }
+        lock.withLock { marks = rays }
+        return nil
+    }
     func mark(at point: CGPoint = CGPoint(x: 0.5, y: 0.5)) -> String? {
         guard let v = view() else { return "Hold steady • waiting for motion data" }
-        guard v.rate < 0.055 else { return "Hold still before marking" }
+        guard v.rate < 0.10 else { return "Wait for gimbal to stop and tap again" }
         let r = v.ray(point)
-        if v.marks.contains(where: { simd_dot(r, $0) > 0.99995 }) { return "Already marked here" }
+        if v.marks.contains(where: { simd_dot(r, $0) > 0.99995 }) { return "Same spot. Tap the next corner on video." }
         if v.marks.count == 4 {
             for i in 0..<4 {
                 let normal = simd_cross(v.marks[i], v.marks[(i+1)%4])

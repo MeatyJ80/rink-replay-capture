@@ -386,14 +386,20 @@ struct ContentView: View {
         if mapping {
             if value == "suggest" { suggestIce(); return }
             if value == "cancel" { ice.cancelSetup(); mapping = false }
-            if value == "area" && ice.count == 4 {
-                if ice.saveArea() { mapping = false; remoteNotice = "Recording area on" }
-                else { remoteNotice = "Undo and mark corners in clockwise order" }
+            if (value == "area" && ice.count == 4) || (value == "accept" && ice.count == 7) {
+                if let error = ice.saveRink() { remoteNotice = error }
+                else { dock.armRink(); mapping = false; remoteNotice = "Rink saved" }
             }
             if value == "undo" { ice.undo() }
-            if value == "accept" && ice.count == 7 { ice.finishSetup(); mapping = false }
             let parts = value.split(separator:":")
-            if parts.count == 4, parts[0] == "pin", Int(parts[1]) == ice.count, camera.isWide,
+            if parts.first == "box", parts.count == 6, Int(parts[1]) == ice.count, camera.isWide {
+                let numbers = parts.dropFirst(2).compactMap { Double($0) }
+                if numbers.count == 4 && numbers.allSatisfy({ $0.isFinite }) {
+                    remoteNotice = ice.box(CGPoint(x:numbers[0],y:numbers[1]), CGPoint(x:numbers[2],y:numbers[3])) ?? "Check all four corners"
+                }
+            } else if parts.first == "pin" && Int(parts.dropFirst().first ?? "") != ice.count {
+                remoteNotice = "Pin changed. Tap the next corner again."
+            } else if parts.count == 4, parts[0] == "pin", Int(parts[1]) == ice.count, camera.isWide,
                let x = Double(parts[2]), let y = Double(parts[3]), (0...1).contains(x), (0...1).contains(y) {
                 remoteNotice = ice.mark(at: CGPoint(x:x,y:y)) ?? ""
             }
@@ -431,7 +437,7 @@ struct ContentView: View {
             .disabled(cameraBusy || camera.configuring)
             if bench.paired { Image(systemName: "ipad").foregroundStyle(.cyan) }
             Label(
-                (dock.follows || dock.status.hasPrefix("Stopped")) ? dock.status : dock.isConnected ? "Gimbal" : "No gimbal",
+                (dock.follows || dock.armNext || dock.status.hasPrefix("Stopped")) ? dock.status : dock.isConnected ? "Gimbal" : "No gimbal",
                 systemImage: dock.isConnected
                     ? "checkmark.circle.fill"
                     : "exclamationmark.circle"
@@ -1059,7 +1065,7 @@ private struct GimbalPanel: View {
                         Text("Power on the stand and pair your iPhone using DockKit. Mount the phone sideways.")
                         Button("Reconnect") { dock.startMonitoring() }
                     }
-                    Toggle("Follow on next Record + Live", isOn: $dock.armNext)
+                    Toggle("Follow on next Record", isOn: $dock.armNext)
                         .disabled(count != 7 || !dock.isConnected || dock.follows || busy)
                     Button("Follow player group • Beta") {
                         Task {
@@ -1067,13 +1073,13 @@ private struct GimbalPanel: View {
                             if dock.follows { dismiss() }
                         }
                     }.disabled(!dock.isConnected || dock.follows)
-                    Text("Mark the boards at ice level and finish all seven points, then aim at center ice. Follow looks for two moving people inside the boards. It may pause during faceoffs and board battles. Check the map for drift. Tap the red stop square to stop following.")
+                    Text("Mark four corners or add center and both goals. Aim at center before saving. Follow looks for movement in groups on the ice. It may pause during faceoffs and board battles. Check the map for drift. Tap the red stop square to stop following.")
                         .font(.footnote)
                     Button("Apple person tracking") { Task { await dock.setSystemTracking(true) } }
                         .disabled(!dock.isConnected)
                 }
                 Section("Recording area") {
-                    Text("Tap Set up rink, mark four corners clockwise from top left, then tap Save area. Leave headroom. Everything outside is black in movies and streams. The operator preview still sees the full frame.")
+                    Text("Tap Set up rink, mark four corners clockwise from top left, then tap Use 4 + arm. Leave headroom. Everything outside is black in movies and streams. The operator preview still sees the full frame.")
                     if camera.scout.ice.areaRequired {
                         Button("Turn off area and record full frame", role: .destructive) {
                             camera.scout.ice.disableArea()
@@ -1199,16 +1205,22 @@ private struct RinkGuide: View {
     let wide: Bool
     let window: CGFloat
     @State private var hint: String?
-    @State private var last = Date.distantPast
+    @State private var dragBox: CGRect?
     private var done: Bool { count == 7 }
     private func cancel() {
         ice.cancelSetup()
         count = ice.count
         mapping = false
     }
+    private func save() {
+        hint = ice.saveRink()
+        guard hint == nil else { return }
+        count = ice.count
+        dock.armRink()
+        mapping = false
+    }
     private func mark(_ point: CGPoint) {
-        guard !done, Date().timeIntervalSince(last) > 0.35 else { return }
-        last = Date()
+        guard !done else { return }
         hint = ice.mark(at: point)
         count = ice.count
         if hint == nil { UIImpactFeedbackGenerator(style: .medium).impactOccurred() }
@@ -1217,8 +1229,8 @@ private struct RinkGuide: View {
         VStack(spacing: 6) {
             Text(done ? "REVIEW" : "STEP \(count + 1) OF 7").font(.caption.bold()).foregroundStyle(.cyan)
             RinkDiagram(count: count)
-            Text(done ? "Rink marked" : IceMap.steps[min(count, 6)]).font(.headline)
-            Text(hint ?? (done ? "Check the pins. Aim back at center ice." : count < 4 ? "Area only? Leave headroom. For tracking, tap the ice at the boards." : count == 4 ? "Save area for video only, or tap center ice to continue tracking setup." : "Tap the middle of the goal line."))
+            Text(done ? "Rink marked" : String(count+1) + " • " + IceMap.steps[min(count, 6)]).font(.headline)
+            Text(hint ?? (done ? "Check the pins. Aim back at center ice." : count < 4 ? "Drag a box or tap corners clockwise." : count == 4 ? "Use four corners now or tap center ice and both goals for precision." : "Tap the middle of the goal line."))
                 .foregroundStyle(hint == nil ? Color.white : Color.yellow).font(.caption)
             Button("Cancel", action: cancel).frame(minHeight: 44)
         }.multilineTextAlignment(.center).frame(width: 114)
@@ -1251,10 +1263,29 @@ private struct RinkGuide: View {
                     }
                 }
             }
+            if let rect = dragBox {
+                Rectangle().fill(Color.mint.opacity(0.18)).overlay(Rectangle().stroke(Color.mint,lineWidth:2))
+                    .frame(width:rect.width,height:rect.height).position(x:rect.midX,y:rect.midY)
+            }
             Image(systemName: "scope").font(.title).foregroundStyle(.yellow).shadow(radius: 2)
         }
         .frame(width: window, height: height).clipped().contentShape(Rectangle())
-        .onTapGesture { p in mark(CGPoint(x:p.x/window, y:1-p.y/height)) }
+        .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .local)
+            .onChanged { value in
+                if count <= 1 {
+                    dragBox = CGRect(origin:value.startLocation, size:value.translation).standardized
+                }
+            }
+            .onEnded { value in
+                dragBox = nil
+                let a = value.startLocation, b = value.location
+                if count <= 1 && max(abs(a.x-b.x),abs(a.y-b.y)) > 18 {
+                    hint = ice.box(CGPoint(x:a.x/window,y:1-a.y/height), CGPoint(x:b.x/window,y:1-b.y/height))
+                    count = ice.count
+                } else {
+                    mark(CGPoint(x:a.x/window,y:1-a.y/height))
+                }
+            })
         .overlay(Rectangle().stroke(Color.white.opacity(0.5)).allowsHitTesting(false))
     }
     private var tools: some View {
@@ -1265,18 +1296,15 @@ private struct RinkGuide: View {
                 HStack(spacing: 4) { arrow("up",0,1); arrow("down",0,-1) }
             }
             Button {
-                if done { ice.finishSetup(); mapping = false }
+                if done { save() }
                 else { mark(CGPoint(x:0.5,y:0.5)) }
             } label: {
-                Text(done ? "Use rink" : "Mark crosshair").font(.subheadline.bold())
+                Text(done ? "Use rink + arm" : "Mark crosshair").font(.subheadline.bold())
                     .multilineTextAlignment(.center).frame(width: 106, height: 52)
                     .foregroundStyle(.black).background(done ? Color.mint : Color.yellow, in: RoundedRectangle(cornerRadius: 12))
             }
             if count == 4 {
-                Button("Save area") {
-                    if ice.saveArea() { count = ice.count; mapping = false }
-                    else { hint = "Check corners and undo" }
-                }.buttonStyle(.borderedProminent).tint(.teal)
+                Button("Use 4 + arm") { save() }.buttonStyle(.borderedProminent).tint(.teal)
             }
             if count == 0 {
                 Button("Find ice", action:suggest).buttonStyle(.borderedProminent)

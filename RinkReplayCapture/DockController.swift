@@ -53,7 +53,12 @@ final class DockController: ObservableObject {
                         await self.trip("Wrong direction"); return
                     }
                     if ProcessInfo.processInfo.systemUptime >= self.deadline {
-                        await self.trip("No fresh frames"); return
+                        self.command = 0
+                        self.filtered = nil
+                        self.candidate = nil
+                        self.status = "Holding • waiting for fresh frames"
+                        await self.stop()
+                        continue
                     }
                 }
             }
@@ -87,6 +92,10 @@ final class DockController: ObservableObject {
             await self.stop()
             if self.follows { self.status = "Waiting for camera frames" }
         }
+    }
+    func armRink() {
+        armNext = isConnected
+        status = isConnected ? "Follow armed • press Record" : "Rink saved • connect gimbal"
     }
     func follow(_ camera: CameraController) async {
         guard camera.position == .back else { status = "Choose the rear camera first"; return }
