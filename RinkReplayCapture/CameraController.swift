@@ -1214,13 +1214,13 @@ private final class PuckCue {
             velocity = nil
             return nil
         }
-        let dx = next.x - previous.x
-        let dy = next.y - previous.y
-        defer { velocity = CGPoint(x: dx, y: dy) }
+        let travelX = next.x - previous.x
+        let travelY = next.y - previous.y
+        defer { velocity = CGPoint(x: travelX, y: travelY) }
         guard let last = velocity else { return nil }
-        let dot = dx * last.x + dy * last.y
-        let magnitude = hypot(dx,dy) * hypot(last.x,last.y)
-        guard dot > magnitude * 0.65, hypot(dx-last.x,dy-last.y) < 0.045 else { return nil }
+        let dot = travelX * last.x + travelY * last.y
+        let magnitude = hypot(travelX,travelY) * hypot(last.x,last.y)
+        guard dot > magnitude * 0.65, hypot(travelX-last.x,travelY-last.y) < 0.045 else { return nil }
         return next
     }
 }
