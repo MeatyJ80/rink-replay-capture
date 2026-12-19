@@ -19,10 +19,16 @@ workflows:
           options:
             deploymentTarget:
               iOS: "18.0"
+          packages:
+            HaishinKit:
+              url: https://github.com/HaishinKit/HaishinKit.swift.git
+              exactVersion: 2.0.8
           targets:
             RinkReplayCapture:
               type: application
               platform: iOS
+              dependencies:
+                - package: HaishinKit
               sources:
                 - RinkReplayCapture
               settings:
@@ -87,10 +93,16 @@ workflows:
           options:
             deploymentTarget:
               iOS: "18.0"
+          packages:
+            HaishinKit:
+              url: https://github.com/HaishinKit/HaishinKit.swift.git
+              exactVersion: 2.0.8
           targets:
             RinkReplayCapture:
               type: application
               platform: iOS
+              dependencies:
+                - package: HaishinKit
               sources:
                 - RinkReplayCapture
               settings:
