@@ -212,7 +212,9 @@ struct ContentView: View {
             reviewMessage = "Camera interrupted • check recording and Follow"
         }
         .onReceive(NotificationCenter.default.publisher(for: AVCaptureSession.interruptionEndedNotification, object:camera.session)) { _ in
-            if !cameraBusy && scenePhase == .active { Task { await camera.start() } }
+            guard scenePhase == .active else { return }
+            if live.active || camera.isRecording { camera.resumeCapture() }
+            else if !cameraBusy { Task { await camera.start() } }
             reviewMessage = "Camera interruption ended • verify video and resume Follow"
         }
         .onReceive(board.objectWillChange) { _ in
@@ -256,13 +258,18 @@ struct ContentView: View {
                 await dock.halt()
             }
         }
+        .onChange(of: camera.isFinalizing) { _, finishing in
+            if !finishing && scenePhase == .active && !live.active && !camera.session.isRunning {
+                Task { await camera.start() }
+            }
+        }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
                 UIApplication.shared.isIdleTimerDisabled = true
 
                 Task {
                     camera.protectAudio()
-                    if !live.active && !camera.isRecording && !dock.follows && camera.status != "Camera active" {
+                    if !live.active && !camera.isRecording && !dock.follows && (!camera.session.isRunning || camera.status != "Camera active") {
                         await camera.start()
                     }
                     if !dock.isConnected && !dock.follows { dock.startMonitoring() }
@@ -389,8 +396,9 @@ struct ContentView: View {
         r.quality = live.mode.rawValue
         r.diagnostic = showTarget ? dock.target : nil
         let blocked = cameraBusy || mapping ? nil : Readiness(camera,live,dock).reason
-        r.start = blocked == nil ? remoteTitle : ""
-        r.message = gameDay || showSettings || showAIInfo || showScoreSettings || showLiveInfo ? "Close the open panel on the iPhone." : (blocked ?? live.issue ?? remoteNotice)
+        let panelOpen = gameDay || showSettings || showAIInfo || showScoreSettings || showLiveInfo
+        r.start = blocked == nil && !panelOpen && !mapping && !live.saving && !camera.configuring ? remoteTitle : ""
+        r.message = panelOpen ? "Close the open panel on the iPhone." : (blocked ?? live.issue ?? remoteNotice)
         r.heat = heat
         r.stream = live.active ? live.summary : camera.isRecording ? "REC " + recordingTime : camera.status
         let battery = UIDevice.current.batteryLevel

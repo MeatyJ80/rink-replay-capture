@@ -400,10 +400,11 @@ struct TabletHome: View {
                     }
                 }
                 .confirmationDialog(confirm, isPresented: Binding(get: { !confirm.isEmpty }, set: { if !$0 { confirm = "" } }), titleVisibility: .visible) {
-                    if confirm == "Stop capture?" {
+                    let requested = confirm
+                    if requested == "Stop capture?" {
                         Button("Stop",role:.destructive) { link.command("stop") }
-                    } else if confirm == info.start {
-                        Button("Start",role:.destructive) { link.command("start:" + info.start) }
+                    } else if !requested.isEmpty && requested == info.start {
+                        Button("Start",role:.destructive) { guard requested == link.report.start else { return }; link.command("start:" + requested) }
                     }
                     Button("Cancel", role:.cancel) {}
                 }

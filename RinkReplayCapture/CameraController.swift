@@ -134,6 +134,15 @@ final class CameraController: NSObject, ObservableObject,
         }
     }
 
+    func resumeCapture() {
+        let session = self.session
+        queue.async {
+            if !session.isInterrupted && !session.isRunning && !session.inputs.isEmpty {
+                session.startRunning()
+            }
+        }
+    }
+
     func start() async {
         guard !isRecording, !isFinalizing else { return }
 
