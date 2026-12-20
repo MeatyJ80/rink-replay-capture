@@ -1,4 +1,5 @@
 import Foundation
+import CoreGraphics
 
 struct GameSource: Codable, Equatable {
     let season: String
