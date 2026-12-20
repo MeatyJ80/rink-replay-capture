@@ -33,6 +33,23 @@ final class DockController: ObservableObject {
     private var command = 0.0
     private var origin = 0.0
     private var deadline = 0.0
+    private var motionHoldSince: Double?
+    // Stop immediately on untrusted motion; never search outside the saved rink.
+    // Brief gaps may recover, but a sustained gap disarms Follow.
+    private func holdForRinkCheck() async {
+        let now = ProcessInfo.processInfo.systemUptime
+        if let since = motionHoldSince {
+            if now - since >= 0.8 { await trip("Check motion and rink limits") }
+            return
+        }
+        motionHoldSince = now
+        command = 0
+        candidate = nil
+        filtered = nil
+        confidence = "Low"
+        status = "Holding • verifying rink limits"
+        await stop()
+    }
     private func trip(_ reason: String) async {
         clearFollow()
         status = "Stopped • " + reason
@@ -44,7 +61,8 @@ final class DockController: ObservableObject {
                 do { try await Task.sleep(for: .milliseconds(40)) } catch { return }
                 guard let self, self.epoch == id, self.follows else { return }
                 guard let w = ice.panWindow() else {
-                    await self.trip("Check motion and rink limits"); return
+                    await self.holdForRinkCheck()
+                    continue
                 }
                 if self.command != 0 {
                     self.origin = self.command > 0 ? max(self.origin, w.angle) : min(self.origin, w.angle)
@@ -77,6 +95,7 @@ final class DockController: ObservableObject {
         candidate = nil
         command = 0
         armNext = false
+        motionHoldSince = nil
         epoch += 1
         safety?.cancel()
         scout?.listen(nil)
@@ -128,8 +147,10 @@ final class DockController: ObservableObject {
                 defer { self.sending = false }
                 guard self.epoch == id else { return }
                 guard let w = self.scout?.ice.panWindow() else {
-                    await self.trip("Check motion and rink limits"); return
+                    await self.holdForRinkCheck()
+                    return
                 }
+                self.motionHoldSince = nil
                 guard let point, count >= 2, point.x.isFinite,
                       let last = self.candidate, abs(last.x - point.x) < 0.15 else {
                     let now = ProcessInfo.processInfo.systemUptime
@@ -186,8 +207,12 @@ final class DockController: ObservableObject {
         else { clearFollow() }
     }
     func halt() async {
-        clearFollow()
-        if !isSystemTracking { await stop() }
+        if isSystemTracking && isConnected {
+            await setSystemTracking(false)
+        } else {
+            clearFollow()
+            await stop()
+        }
     }
     func startMonitoring() {
         clearFollow()

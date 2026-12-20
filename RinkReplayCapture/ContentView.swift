@@ -1075,14 +1075,14 @@ private struct GimbalPanel: View {
                     }.disabled(!dock.isConnected || dock.follows)
                     Text("Mark four corners or add center and both goals. Aim at center before saving. Follow looks for movement in groups on the ice. It may pause during faceoffs and board battles. Check the map for drift. Tap the red stop square to stop following.")
                         .font(.footnote)
-                    Button("Apple person tracking") { Task { await dock.setSystemTracking(true) } }
-                        .disabled(!dock.isConnected)
+                    Text("Follow stays off until the rink boundary is saved.").font(.footnote)
                 }
                 Section("Recording area") {
-                    Text("Tap Set up rink, mark four corners clockwise from top left, then tap Use 4 + arm. Leave headroom. Everything outside is black in movies and streams. The operator preview still sees the full frame.")
+                    Text("Center the rear camera on the ice. Tap Set up rink and drag around the ice, or tap four corners clockwise. Check the outline, then tap Use 4 + arm. The operator preview still sees the full frame.")
                     if camera.scout.ice.areaRequired {
                         Button("Turn off area and record full frame", role: .destructive) {
                             camera.scout.ice.disableArea()
+                            Task { await dock.halt() }
                             dismiss()
                         }.disabled(busy)
                     }
@@ -1119,7 +1119,7 @@ private struct GimbalPanel: View {
                 Section("Player tracking") {
                     Slider(value: $dock.sensitivity, in: 0.4...1.8, step: 0.1) { Text("Sensitivity") }
                     Text("Sensitivity \(Int((dock.sensitivity * 100).rounded()))%")
-                    Text("Automatic follow pans horizontally between the marked ends. Manual arrows and Apple tracking bypass these limits.")
+                    Text("Hockey Follow pans between the marked ends. Manual arrows bypass these limits.")
                     Toggle("Widen after losing play",isOn:$dock.widenOnLoss)
                     Text("Gradually zooms out to 1× after losing the group. Disabled with a recording area.").font(.caption)
                     Toggle("Reverse pan", isOn: $dock.reversePan)
@@ -1267,24 +1267,25 @@ private struct RinkGuide: View {
                 Rectangle().fill(Color.mint.opacity(0.18)).overlay(Rectangle().stroke(Color.mint,lineWidth:2))
                     .frame(width:rect.width,height:rect.height).position(x:rect.midX,y:rect.midY)
             }
-            Image(systemName: "scope").font(.title).foregroundStyle(.yellow).shadow(radius: 2)
+            Image(systemName: "scope").font(.title).foregroundStyle(.yellow).shadow(radius: 2).allowsHitTesting(false)
         }
         .frame(width: window, height: height).clipped().contentShape(Rectangle())
-        .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .local)
+        .gesture(SpatialTapGesture(coordinateSpace: .local).onEnded { value in
+            mark(CGPoint(x: value.location.x / window, y: 1 - value.location.y / height))
+        })
+        .simultaneousGesture(DragGesture(minimumDistance: 18, coordinateSpace: .local)
             .onChanged { value in
                 if count <= 1 {
-                    dragBox = CGRect(origin:value.startLocation, size:value.translation).standardized
+                    dragBox = CGRect(origin: value.startLocation, size: value.translation).standardized
                 }
             }
             .onEnded { value in
                 dragBox = nil
+                guard count <= 1 else { return }
                 let a = value.startLocation, b = value.location
-                if count <= 1 && max(abs(a.x-b.x),abs(a.y-b.y)) > 18 {
-                    hint = ice.box(CGPoint(x:a.x/window,y:1-a.y/height), CGPoint(x:b.x/window,y:1-b.y/height))
-                    count = ice.count
-                } else {
-                    mark(CGPoint(x:a.x/window,y:1-a.y/height))
-                }
+                hint = ice.box(CGPoint(x: a.x / window, y: 1 - a.y / height),
+                               CGPoint(x: b.x / window, y: 1 - b.y / height))
+                count = ice.count
             })
         .overlay(Rectangle().stroke(Color.white.opacity(0.5)).allowsHitTesting(false))
     }

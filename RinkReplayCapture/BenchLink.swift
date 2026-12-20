@@ -107,7 +107,7 @@ final class BenchLink: NSObject, ObservableObject, MCSessionDelegate, MCNearbySe
     }
     func approve() {
         guard host, !pin.isEmpty, !paired else { return }
-        guard !approvalSent, let session else { return }
+        guard let session else { return }
         approvalSent = true
         status = "Waiting for iPad confirmation…"
         repeatHandshake("approved", session)
@@ -115,7 +115,7 @@ final class BenchLink: NSObject, ObservableObject, MCSessionDelegate, MCNearbySe
     private func repeatHandshake(_ message: String, _ link: MCSession) {
         handshake?.cancel()
         handshake = Task { @MainActor [weak self] in
-            for _ in 0..<10 {
+            for _ in 0..<20 {
                 guard let self, self.session === link, !self.paired, !Task.isCancelled else { return }
                 self.send(message)
                 do { try await Task.sleep(for: .seconds(1)) } catch { return }
@@ -202,8 +202,11 @@ final class BenchLink: NSObject, ObservableObject, MCSessionDelegate, MCNearbySe
             guard self.session === session, self.peer == peerID else { return }
             if !self.host && !self.pin.isEmpty && data == Data("approved".utf8) {
                 self.handshake?.cancel()
-                self.paired = true
-                self.status = "Connected"
+                if !self.paired {
+                    self.paired = true
+                    self.status = "Connected • waiting for camera"
+                }
+                // The phone retries approval until it hears ready. Reply to repeats too.
                 self.send("ready")
                 return
             }
@@ -238,7 +241,12 @@ final class BenchLink: NSObject, ObservableObject, MCSessionDelegate, MCNearbySe
                     if self?.stopNotice == "Phone received stop request" { self?.stopNotice = "" }
                 }
             } else if data.first == 255 {
-                if let image = UIImage(data:data) { self.preview = image; self.lastFrame = Date(); self.send("ack") }
+                self.send("ack")
+                if let image = UIImage(data:data) {
+                    self.preview = image
+                    self.lastFrame = Date()
+                    self.status = "Connected"
+                }
             } else if let value = try? JSONDecoder().decode(GameReport.self, from:data) {
                 self.report = value; self.received = Date(); self.send(value.stamp.uuidString + "|pulse")
             }
@@ -267,7 +275,9 @@ struct PairPanel: View {
                 Text(link.pin).font(.largeTitle.monospacedDigit().bold())
                 if host {
                     Text("Approve only if this code matches your iPad. It can view video, control the camera and start broadcasts.")
-                    Button("Codes match • Allow remote") { link.approve() }.buttonStyle(.borderedProminent)
+                    Button(link.status.hasPrefix("Waiting for iPad") ? "Resend approval" : "Codes match • Allow remote") {
+                        link.approve()
+                    }.buttonStyle(.borderedProminent)
                 } else { Text("Approve on the iPhone.") }
             }
             if link.started { Button("Disconnect", role: .destructive) { link.close() }.buttonStyle(.bordered) }

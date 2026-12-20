@@ -1157,7 +1157,9 @@ final class PlayerScout: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
         let area = zone == nil ? nil : ice.visibleArea()
         worker.async { [self] in
             defer { lock.withLock { busy = false } }
-            if !calibrated || rink == nil { Task { @MainActor in action(nil, -3, "") }; return }
+            guard calibrated, rink != nil, zone?.count == 4 else {
+                Task { @MainActor in action(nil, -3, "") }; return
+            }
             guard pose == .landscapeRight || pose == .landscapeLeft else {
                 Task { @MainActor in action(nil, -1, "") }
                 return
@@ -1203,10 +1205,7 @@ final class PlayerScout: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
                 let dx = rect.width * 0.20
                 guard surface.playable(CGPoint(x: foot.x - dx, y: foot.y)),
                       surface.playable(CGPoint(x: foot.x + dx, y: foot.y)) else { continue }
-                if let zone {
-                    let ray = surface.ray(foot)
-                    guard zone.count == 4, zone.allSatisfy({ simd_dot($0,ray) > 0 }) else { continue }
-                }
+                guard let zone, zone.allSatisfy({ simd_dot($0, surface.ray(foot)) > 0 }) else { continue }
                 feet.append(foot)
             }
             let rays = feet.map { surface.ray($0) }
@@ -1596,7 +1595,8 @@ final class IceMap: @unchecked Sendable {
     }
     // Signed azimuth around gravity, relative to the center mark. Positive is right.
     func panWindow() -> (angle: Double, left: Double, right: Double)? {
-        guard let v = view(), v.marks.count == 7, v.rate < 0.30,
+        guard trackingPlanes()?.count == 4,
+              let v = view(), v.marks.count == 7, v.rate < 0.30,
               abs(v.right.z) < 0.25, abs(v.forward.z) < 0.85,
               let sample = motion.deviceMotion,
               abs(ProcessInfo.processInfo.systemUptime - sample.timestamp) < 0.16 else { return nil }
@@ -1645,6 +1645,7 @@ final class IceMap: @unchecked Sendable {
         return nil
     }
     func mark(at point: CGPoint = CGPoint(x: 0.5, y: 0.5)) -> String? {
+        guard (0...1).contains(point.x), (0...1).contains(point.y) else { return "Tap the next corner inside the live image" }
         guard let v = view() else { return "Hold steady • waiting for motion data" }
         guard v.rate < 0.10 else { return "Wait for gimbal to stop and tap again" }
         let r = v.ray(point)
