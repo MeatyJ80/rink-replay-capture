@@ -490,6 +490,13 @@ struct ScoreboardSettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
+                Section("Game day") {
+                    NavigationLink("Import game • GameSheet or JSON") { GameImport(board: board) }
+                    if board.imported != nil { Text(board.syncing ? "Sync on • " + board.syncNote : board.syncNote).font(.caption) }
+                    ForEach([true,false],id: \.self) { home in
+                        Stepper((home ? board.home.name : board.away.name) + "  " + String(home ? board.homeScore : board.awayScore), onIncrement: { board.changeScore(homeTeam:home,amount:1) }, onDecrement: { board.changeScore(homeTeam:home,amount:-1) })
+                    }
+                }
                 Section("Appearance") {
                     Toggle(
                         "Show scoreboard",

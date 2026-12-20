@@ -44,15 +44,15 @@ final class ScoreboardController: ObservableObject {
     }
 
     @Published var homeScore = 0 {
-        didSet { save() }
+        didSet { manualChange(); save() }
     }
 
     @Published var awayScore = 0 {
-        didSet { save() }
+        didSet { manualChange(); save() }
     }
 
     @Published var period = "1" {
-        didSet { save() }
+        didSet { manualChange(); save() }
     }
 
     @Published var clockSeconds = 900 {
@@ -81,6 +81,11 @@ final class ScoreboardController: ObservableObject {
         didSet { save() }
     }
 
+    @Published var imported: MatchCard?
+    @Published var gameSource: GameSource?
+    @Published var syncing = false
+    @Published var syncNote = "Manual control"
+    var applyingFeed = false
     private var timer: Timer?
     private var clockDeadline: Date?
     private var loading = false
@@ -99,6 +104,8 @@ final class ScoreboardController: ObservableObject {
         var showLogos: Bool
         var opacity: Double
         var savedTeams: [HockeyTeam]
+        var imported: MatchCard?
+        var gameSource: GameSource?
     }
 
     init() {
@@ -188,6 +195,7 @@ final class ScoreboardController: ObservableObject {
 
     func resetGame() {
         stopClock()
+        syncing = false; imported = nil; gameSource = nil
         homeScore = 0
         awayScore = 0
         period = "1"
@@ -269,7 +277,7 @@ final class ScoreboardController: ObservableObject {
             showScoreboard: showScoreboard,
             showLogos: showLogos,
             opacity: opacity,
-            savedTeams: savedTeams
+            savedTeams: savedTeams, imported: imported, gameSource: gameSource
         )
 
         if let data = try? JSONEncoder().encode(game) {
@@ -302,6 +310,7 @@ final class ScoreboardController: ObservableObject {
         showLogos = game.showLogos
         opacity = game.opacity
         savedTeams = game.savedTeams
+        imported = game.imported; gameSource = game.gameSource
 
         loading = false
     }

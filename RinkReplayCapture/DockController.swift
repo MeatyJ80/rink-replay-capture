@@ -27,6 +27,7 @@ final class DockController: ObservableObject {
     @Published var widenOnLoss = false
     private var lostSince: Double?
     private var lastWiden = 0.0
+    @Published private(set) var target: CGPoint?
     @Published var armNext = false
     private var monitor: Task<Void, Never>?
     private var candidate: CGPoint?
@@ -42,6 +43,7 @@ final class DockController: ObservableObject {
             if now - since >= 0.8 { await trip("Check motion and rink limits") }
             return
         }
+        target = nil
         motionHoldSince = now
         command = 0
         candidate = nil
@@ -64,7 +66,15 @@ final class DockController: ObservableObject {
                     await self.holdForRinkCheck()
                     continue
                 }
+                self.motionHoldSince = nil
                 if self.command != 0 {
+                    let room = self.command > 0 ? w.right - w.angle : w.angle - w.left
+                    if room <= 0.02 + abs(self.command) * 0.25 {
+                        self.command = 0; self.target = nil; self.candidate = nil
+                        self.status = "Holding • near rink edge"
+                        await self.stop()
+                        continue
+                    }
                     self.origin = self.command > 0 ? max(self.origin, w.angle) : min(self.origin, w.angle)
                     let delta = w.angle - self.origin
                     if delta * (self.command > 0 ? 1.0 : -1.0) < -0.025 {
@@ -74,7 +84,7 @@ final class DockController: ObservableObject {
                         self.command = 0
                         self.filtered = nil
                         self.candidate = nil
-                        self.status = "Holding • waiting for fresh frames"
+                        self.target = nil; self.status = "Holding • waiting for fresh frames"
                         await self.stop()
                         continue
                     }
@@ -94,7 +104,7 @@ final class DockController: ObservableObject {
         lostSince = nil
         candidate = nil
         command = 0
-        armNext = false
+        target = nil; armNext = false
         motionHoldSince = nil
         epoch += 1
         safety?.cancel()
@@ -151,7 +161,7 @@ final class DockController: ObservableObject {
                     return
                 }
                 self.motionHoldSince = nil
-                guard let point, count >= 2, point.x.isFinite,
+                guard let point, count >= 2, GameRules.validTarget(point),
                       let last = self.candidate, abs(last.x - point.x) < 0.15 else {
                     let now = ProcessInfo.processInfo.systemUptime
                     if self.lostSince == nil { self.lostSince = now }
@@ -164,7 +174,8 @@ final class DockController: ObservableObject {
                     self.confidence = "Low"
                     self.candidate = point
                     self.filtered = nil
-                    self.status = "Holding • looking for play"
+                    self.target = nil
+                    self.status = count == -2 ? "Detection unavailable" : count == -1 ? "Use landscape" : count == -3 ? "Check rink map" : "Holding • looking for play"
                     self.command = 0
                     await self.stop()
                     return
@@ -174,12 +185,13 @@ final class DockController: ObservableObject {
                 self.confidence = detail.hasPrefix("High") ? "High" : "Medium"
                 let old = self.filtered ?? point
                 let p = CGPoint(x: old.x * 0.7 + point.x * 0.3, y: point.y)
+                self.target = p
                 self.filtered = p
                 let error = Double(p.x) - 0.5
                 let sign = error < 0 ? -1.0 : 1.0
                 let room = error < 0 ? w.angle - w.left : w.right - w.angle
                 let speed = min(self.confidence == "High" ? 0.12 : 0.065, max(0, abs(error) - 0.10) * self.sensitivity * 0.65)
-                let limited = min(speed, max(0, room - 0.02) * 0.65)
+                let limited = min(speed, max(0, room - 0.035) * 0.60)
                 if limited < 0.018 || self.command * sign < 0 || error * (Double(point.x) - 0.5) <= 0 {
                     self.command = 0
                     self.status = room < 0.05 ? "Holding • rink limit" : "Holding • play centered"
@@ -345,6 +357,7 @@ final class DockController: ObservableObject {
         do {
             try await accessory.setAngularVelocity(Vector3D())
         } catch {
+            clearFollow()
             status = "Stop error: \(error)"
         }
     }

@@ -10,12 +10,17 @@ struct GameReport: Codable {
     var step = 0
     var area: [CGPoint]?
     var pins: [CGPoint?] = []
+    var options = false, broadcast = false
+    var quality = "", destinations = ""
+    var diagnostic: CGPoint?
     var stamp = UUID()
 }
 
 final class PreviewRelay: @unchecked Sendable {
     private let lock = NSLock()
     private var callback: (@MainActor @Sendable (Data) -> Void)?
+    private var latency = 0.0
+    func adapt(_ delay:Double) { lock.withLock { latency = delay } }
     private var next = 0.0
     private var busy = false
     private let q = DispatchQueue(label: "rink.preview", qos: .utility)
@@ -26,7 +31,8 @@ final class PreviewRelay: @unchecked Sendable {
         let now = ProcessInfo.processInfo.systemUptime
         lock.lock()
         guard let send = callback, !busy, now >= next, let pixel = sample.imageBuffer else { lock.unlock(); return }
-        next = now + (ProcessInfo.processInfo.thermalState.rawValue >= 2 ? 0.5 : 0.16)
+        let interval = GameRules.previewDelay(heat:ProcessInfo.processInfo.thermalState.rawValue,latency:latency)
+        next = now + interval
         busy = true
         lock.unlock()
         q.async { [self] in
@@ -40,7 +46,7 @@ final class PreviewRelay: @unchecked Sendable {
                 default: break
                 }
             }
-            let scale = 960 / max(image.extent.width, image.extent.height)
+            let scale = CGFloat(interval >= 0.30 ? 640 : 960) / max(image.extent.width, image.extent.height)
             image = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
             guard let cg = ci.createCGImage(image, from: image.extent),
                   let jpeg = UIImage(cgImage: cg).jpegData(compressionQuality: 0.43) else { return }
@@ -67,11 +73,18 @@ final class BenchLink: NSObject, ObservableObject, MCSessionDelegate, MCNearbySe
     private var peer: MCPeerID?
     private var approvalSent = false
     private var handshake: Task<Void, Never>?
+    private var resumeKey: String?
+    private var expected: MCPeerID?
+    private var reconnecting = false
+    private var timeout: Task<Void,Never>?
+    private(set) var latency = 0.0
     private var framePending = false
     private var lastSent = Date.distantPast
     private var issued: [UUID:Date] = [:]
     var started: Bool { session != nil }
     func close(_ reason: String = "Disconnected") {
+        timeout?.cancel(); timeout = nil
+        expected = nil; resumeKey = nil; reconnecting = false; latency = 0
         handshake?.cancel()
         handshake = nil
         approvalSent = false
@@ -88,6 +101,21 @@ final class BenchLink: NSObject, ObservableObject, MCSessionDelegate, MCNearbySe
         close()
         self.host = host
         let id = MCPeerID(displayName: (host ? "Camera " : "iPad ") + String(Int.random(in: 1000...9999)))
+        openSession(id)
+    }
+    private func recover(_ previous: MCSession, _ other: MCPeerID) {
+        guard let token = resumeKey, paired else { close("Disconnected. Pair again."); return }
+        let own = previous.myPeerID
+        close()
+        reconnecting = true; expected = other; resumeKey = token
+        openSession(own)
+        status = "Reconnecting to paired device…"
+        timeout = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for:.seconds(25)) } catch { return }
+            if let self, self.reconnecting { self.close("Reconnection timed out. Pair again.") }
+        }
+    }
+    private func openSession(_ id: MCPeerID) {
         let link = MCSession(peer: id, securityIdentity: nil, encryptionPreference: .required)
         session = link; link.delegate = self
         if host {
@@ -101,7 +129,7 @@ final class BenchLink: NSObject, ObservableObject, MCSessionDelegate, MCNearbySe
         }
     }
     func join(_ id: MCPeerID) {
-        guard let session, peer == nil else { return }
+        guard let session, peer == nil, expected == nil || expected == id else { return }
         peer = id; peers = []; status = "Connecting…"
         browser?.invitePeer(id, to: session, withContext: nil, timeout: 25)
     }
@@ -144,7 +172,7 @@ final class BenchLink: NSObject, ObservableObject, MCSessionDelegate, MCNearbySe
     private func transmit(_ data: Data) {
         guard let session, let peer, session.connectedPeers.contains(peer) else { return }
         do { try session.send(data, toPeers: [peer], with: .reliable) }
-        catch { close("Link lost. Pair again.") }
+        catch { recover(session,peer) }
     }
     func update(_ info: GameReport) {
         guard host, paired, let data = try? JSONEncoder().encode(info) else { return }
@@ -163,7 +191,7 @@ final class BenchLink: NSObject, ObservableObject, MCSessionDelegate, MCNearbySe
     }
     func advertiser(_ advertiser: MCNearbyServiceAdvertiser, didReceiveInvitationFromPeer peerID: MCPeerID, withContext context: Data?, invitationHandler: @escaping (Bool, MCSession?) -> Void) {
         DispatchQueue.main.async {
-            guard self.advertiser === advertiser, self.peer == nil, let link = self.session else { invitationHandler(false,nil); return }
+            guard self.advertiser === advertiser, self.peer == nil, self.expected == nil || self.expected == peerID, let link = self.session else { invitationHandler(false,nil); return }
             self.peer = peerID
             advertiser.stopAdvertisingPeer()
             self.status = "Connecting…"
@@ -177,7 +205,11 @@ final class BenchLink: NSObject, ObservableObject, MCSessionDelegate, MCNearbySe
         DispatchQueue.main.async { if self.browser === browser { self.close("Check Local Network permission and Wi-Fi.") } }
     }
     func browser(_ browser: MCNearbyServiceBrowser, foundPeer peerID: MCPeerID, withDiscoveryInfo info: [String:String]?) {
-        DispatchQueue.main.async { if self.browser === browser && self.peer == nil && !self.peers.contains(peerID) { self.peers.append(peerID) } }
+        DispatchQueue.main.async { if self.browser === browser && self.peer == nil && !self.peers.contains(peerID) {
+            if self.reconnecting {
+                if self.expected == peerID { self.join(peerID) }
+            } else { self.peers.append(peerID) }
+        } }
     }
     func browser(_ browser: MCNearbyServiceBrowser, lostPeer peerID: MCPeerID) {
         DispatchQueue.main.async { if self.browser === browser { self.peers.removeAll { $0 == peerID } } }
@@ -185,9 +217,13 @@ final class BenchLink: NSObject, ObservableObject, MCSessionDelegate, MCNearbySe
     func session(_ session: MCSession, peer peerID: MCPeerID, didChange state: MCSessionState) {
         DispatchQueue.main.async {
             guard self.session === session, self.peer == peerID else { return }
-            if state == .notConnected { self.close("Disconnected. Pair again.") }
+            if state == .notConnected { self.recover(session,peerID); return }
             if state == .connected && !self.paired {
                 self.browser?.stopBrowsingForPeers()
+                if self.reconnecting {
+                    if !self.host, let key = self.resumeKey { self.repeatHandshake("resume|" + key,session) }
+                    return
+                }
                 self.status = "Compare codes on both devices"
                 if !self.host {
                     self.pin = String(Int.random(in: 100000...999999))
@@ -200,6 +236,22 @@ final class BenchLink: NSObject, ObservableObject, MCSessionDelegate, MCNearbySe
         guard data.count <= 1000000 else { return }
         DispatchQueue.main.async {
             guard self.session === session, self.peer == peerID else { return }
+            if self.reconnecting && !self.paired {
+                guard let key = self.resumeKey, peerID == self.expected else { return }
+                if self.host && data == Data(("resume|" + key).utf8) {
+                    if !self.approvalSent { self.approvalSent = true; self.repeatHandshake("resumed",session) }
+                    return
+                }
+                if !self.host && data == Data("resumed".utf8) {
+                    self.handshake?.cancel(); self.reconnecting = false
+                    self.paired = true; self.status = "Connected"; self.send("ready"); return
+                }
+                if !self.host || !self.approvalSent || data != Data("ready".utf8) { return }
+            }
+            if !self.host && self.paired && data == Data("resumed".utf8) { self.send("ready"); return }
+            if !self.host && self.paired && data.count == 42, let msg = String(data:data,encoding:.utf8), msg.hasPrefix("token|") {
+                self.resumeKey = String(msg.dropFirst(6)); return
+            }
             if !self.host && !self.pin.isEmpty && data == Data("approved".utf8) {
                 self.handshake?.cancel()
                 if !self.paired {
@@ -214,6 +266,10 @@ final class BenchLink: NSObject, ObservableObject, MCSessionDelegate, MCNearbySe
                 self.handshake?.cancel()
                 self.paired = true
                 self.lastPulse = Date(); self.status = "iPad paired"
+                self.reconnecting = false
+                let token = UUID().uuidString
+                self.resumeKey = token
+                self.send("token|" + token)
                 return
             }
             if !self.paired {
@@ -226,7 +282,10 @@ final class BenchLink: NSObject, ObservableObject, MCSessionDelegate, MCNearbySe
                 guard data.count < 256, let text = String(data:data, encoding:.utf8) else { return }
                 if text == "emergency" { self.commands.send(text); return }
                 if text == "preview" { self.retryPreview(); return }
-                if text == "ack" { self.framePending = false; return }
+                if text == "ack" {
+                    self.latency = 0.65*self.latency + 0.35*max(0,Date().timeIntervalSince(self.lastSent))
+                    self.framePending = false; return
+                }
                 let parts = text.split(separator: "|", maxSplits: 1)
                 guard parts.count == 2, let uuid = UUID(uuidString: String(parts[0])), let date = self.issued[uuid],
                       Date().timeIntervalSince(date) < 4 else { return }
@@ -241,8 +300,8 @@ final class BenchLink: NSObject, ObservableObject, MCSessionDelegate, MCNearbySe
                     if self?.stopNotice == "Phone received stop request" { self?.stopNotice = "" }
                 }
             } else if data.first == 255 {
-                self.send("ack")
                 if let image = UIImage(data:data) {
+                    self.send("ack")
                     self.preview = image
                     self.lastFrame = Date()
                     self.status = "Connected"
@@ -264,7 +323,7 @@ struct PairPanel: View {
         VStack(spacing: 12) {
             Label(link.status, systemImage: "ipad.and.iphone").font(.headline)
             if !link.started {
-                Text(host ? "Open Remote on your iPad. Both devices need Wi-Fi and Bluetooth on and Local Network access." : "On the iPhone open Settings → iPad remote → Pair iPad.")
+                Text(host ? "Open Remote on your iPad. Both devices need Wi-Fi and Bluetooth on and Local Network access." : "On the iPhone open Game day → Remote → Pair iPad.")
                 Button(host ? "Pair iPad" : "Find camera") { link.begin(host: host) }.buttonStyle(.borderedProminent)
             }
             if !link.peers.isEmpty { Text("Tap your camera below").foregroundStyle(.mint) }
@@ -370,6 +429,10 @@ struct TabletHome: View {
                         if let frame = link.preview {
                             Image(uiImage: frame).resizable().scaledToFit().frame(width: box.size.width, height: box.size.height)
                         }
+                        if let p = info.diagnostic, !oldFrame {
+                            Image(systemName:"scope").font(.title).foregroundStyle(.yellow)
+                                .position(x:p.x*box.size.width,y:(1-p.y)*box.size.height)
+                        }
                         if let rect = outline {
                             Rectangle().stroke(Color.mint,lineWidth:3).frame(width:rect.width,height:rect.height)
                                 .position(x:rect.midX,y:rect.midY)
@@ -424,7 +487,22 @@ struct TabletHome: View {
                 }.buttonStyle(.borderedProminent).tint(.red)
                     .disabled(!info.busy && (oldFrame || !info.landscape || info.start.isEmpty))
                 if !info.landscape { Text("Turn iPhone sideways").foregroundStyle(.orange) }
-                key("Bad Tracking","flag").tint(.orange)
+                if oldFrame { Text("Waiting for current video before starting or moving.").font(.caption) }
+                if !info.busy {
+                    DisclosureGroup("Camera and broadcast") {
+                        key("Switch camera","camera")
+                        Menu("Quality • " + info.quality) {
+                            ForEach(BroadcastMode.allCases,id:\.self) { mode in
+                                Button(mode.rawValue) { link.command(mode.rawValue) }
+                            }
+                        }
+                        if info.broadcast { key("Use local recording only","local") }
+                        else if info.options && !info.destinations.isEmpty { key("Arm " + info.destinations,"broadcast") }
+                        else { Text("Select destinations and allow broadcast arming on iPhone.").font(.caption) }
+                    }
+                }
+                HStack { key("Toggle score overlay","overlay"); key("Toggle puck assist","puck") }
+                if info.follow { key("Bad Tracking","flag").tint(.orange) }
                 HStack { key("Home −","h-"); key("Home +","h+") }
                 HStack { key("Away −","a-"); key("Away +","a+") }
                 HStack { key(info.running ? "Pause" : "Run clock","clock"); Menu("Period " + info.period) {
@@ -432,7 +510,8 @@ struct TabletHome: View {
                 }.buttonStyle(.bordered) }
                 HStack { key("1×","z1"); key("2×","z2"); key("3×","z3") }
                 if !info.busy { key(info.step == 7 ? "Remap rink" : "Set up rink","map").disabled(!info.landscape || oldFrame) }
-                key(info.follow ? "Stop tracking" : "Follow players",info.follow ? "halt" : "follow").disabled(!info.connected)
+                key(info.follow ? "Stop tracking" : "Follow players",info.follow ? "halt" : "follow").disabled(!info.connected || (!info.follow && (oldFrame || info.step != 7)))
+                if !info.connected || info.step != 7 { Text("Follow needs a paired gimbal and saved rink.").font(.caption) }
             }
             HStack { key("←","left"); key("↑","up"); key("↓","down"); key("→","right") }.disabled(!info.connected || oldFrame)
         }

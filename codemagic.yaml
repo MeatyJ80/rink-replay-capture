@@ -5,6 +5,13 @@ workflows:
     environment:
       xcode: latest
     scripts:
+      - name: Game day validation
+        script: |
+          set -e
+          cp RinkReplayCapture/GameRules.swift /tmp/GameChecks.swift
+          sed -n '/^struct PlayEvidence:/,/^}/p' RinkReplayCapture/CameraController.swift >> /tmp/GameChecks.swift
+          cat Tests/GameChecks.swift >> /tmp/GameChecks.swift
+          xcrun --sdk macosx swift /tmp/GameChecks.swift
       - name: Install XcodeGen
         script: brew install xcodegen
       - name: Generate iOS project
@@ -55,7 +62,7 @@ workflows:
                   INFOPLIST_KEY_NSMicrophoneUsageDescription: "Record hockey game audio."
                   INFOPLIST_KEY_UIFileSharingEnabled: YES
                   INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace: YES
-                  MARKETING_VERSION: "3.0"
+                  MARKETING_VERSION: "4.0"
                   CURRENT_PROJECT_VERSION: "3"
           EOF
           xcodegen generate
@@ -90,6 +97,13 @@ workflows:
         bundle_identifier: com.eizley.rinkreplaycapture.BT87TVJ4R5
       xcode: latest
     scripts:
+      - name: Game day validation
+        script: |
+          set -e
+          cp RinkReplayCapture/GameRules.swift /tmp/GameChecks.swift
+          sed -n '/^struct PlayEvidence:/,/^}/p' RinkReplayCapture/CameraController.swift >> /tmp/GameChecks.swift
+          cat Tests/GameChecks.swift >> /tmp/GameChecks.swift
+          xcrun --sdk macosx swift /tmp/GameChecks.swift
       - name: Install XcodeGen
         script: brew install xcodegen
       - name: Generate iOS project
@@ -140,7 +154,7 @@ workflows:
                   INFOPLIST_KEY_NSMicrophoneUsageDescription: "Record hockey game audio."
                   INFOPLIST_KEY_UIFileSharingEnabled: YES
                   INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace: YES
-                  MARKETING_VERSION: "3.1"
+                  MARKETING_VERSION: "4.0"
                   VERSIONING_SYSTEM: apple-generic
                   CURRENT_PROJECT_VERSION: "1"
           EOF

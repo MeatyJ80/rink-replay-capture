@@ -670,6 +670,7 @@ final class HockeyFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, 
     }
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sample: CMSampleBuffer, from connection: AVCaptureConnection) {
+        var clean: CMSampleBuffer?
         if output === video, let area {
             polygon = area.visibleArea()
             let unavailable = polygon.count < 3
@@ -678,6 +679,7 @@ final class HockeyFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, 
                 if let change = areaChange { Task { @MainActor in change(unavailable) } }
             }
             if let movie, !movie.ended, let maskedFrame = compose(sample, width: mode.width, local: true) {
+                clean = maskedFrame
                 movie.push(maskedFrame, video: true)
             }
         } else {
@@ -688,7 +690,7 @@ final class HockeyFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, 
         if output === video {
             let pts = sample.presentationTimeStamp.seconds
             let takeLow = pts < lastLowPTS || pts - lastLowPTS >= 0.032
-            var normal: CMSampleBuffer?
+            var normal: CMSampleBuffer? = graphic == nil ? clean : nil
             var small: CMSampleBuffer?
             for (service, stream) in targets {
                 let low = reduced.contains(service)
@@ -706,6 +708,7 @@ final class HockeyFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, 
             }
             if small != nil { lastLowPTS = pts }
         } else {
+            guard sample.numSamples > 0, sample.numSamples <= 1_000_000, sample.presentationTimeStamp.isNumeric else { return }
             let count = AVAudioFrameCount(sample.numSamples)
             guard let desc = sample.formatDescription, let fmt = AVAudioFormat(cmAudioFormatDescription: desc) as AVAudioFormat?,
                   let pcm = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: count)
@@ -807,7 +810,7 @@ final class LiveGame: ObservableObject {
             return
         }
         let ready = destinations.filter { (try? $0.hasKey()) == true }
-        guard dock != nil || ready.count == destinations.count else {
+        guard ready.count == destinations.count else {
             issue = "Save a key for every selected destination first."
             return
         }
@@ -899,7 +902,12 @@ final class LiveGame: ObservableObject {
             guard generation == token, !Task.isCancelled else { return }
             if healthy { retry = 0 }
             if state[service]?.hasPrefix("Switching") == true { try? await Task.sleep(for: .seconds(1)); continue }
-            guard retry < delays.count else { break }
+            if retry >= delays.count {
+                guard combined && local.hasPrefix("REC") else { break }
+                state[service] = "Offline • retry in 60s"
+                do { try await Task.sleep(for:.seconds(60)) } catch { return }
+                continue
+            }
             let delay = delays[retry]
             retry += 1
             state[service] = "Retry \(retry)/\(delays.count)"
@@ -945,6 +953,7 @@ final class LiveGame: ObservableObject {
             try Task.checkCancellation()
             feed.route(service, stream)
             state[service] = "Sending"
+            var priorDrops = 0
             var stalled = 0
             while !Task.isCancelled {
                 try await Task.sleep(nanoseconds: 2_000_000_000)
@@ -952,7 +961,8 @@ final class LiveGame: ObservableObject {
                 let frames = await stream.currentFPS
                 let media = await feed.health(service)
                 guard token == generation else { break }
-                let slow = await monitor.congested
+                let slow = await monitor.congested || media.drops - priorDrops > 12
+                priorDrops = media.drops
                 guard generation == token, !Task.isCancelled else { break }
                 if profile == .standard && slow && !economy.contains(service) {
                     economy.insert(service)
@@ -1266,6 +1276,7 @@ final class PlayerScout: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
                 lastPlay = surface.ray(targetPoint)
                 playTime = now
             }
+            if let point = bestPoint, !surface.playable(point) { bestPoint = nil }
             var detail = ""
             if bestCount < 2 { bestPoint = nil }
             var puckPoint: CGPoint?
@@ -1305,7 +1316,7 @@ final class PlayerScout: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
             let evidence = PlayEvidence(time:now, players:bestCount, group:bestPoint, puck:puckPoint,
                 drift:drift, agreement:agreement, continuous:continuous, leftBound:left, rightBound:right)
             let result = evidence.estimate()
-            bestPoint = result.point
+            bestPoint = result.point.flatMap { GameRules.validTarget($0) && valid($0) ? $0 : nil }
             detail = result.level + " • " + detail
             history.push(pixel, flip:!rotated && pose == .landscapeLeft, input:evidence, point:bestPoint, area:area)
             if !usePuck { cue.reset() }
@@ -1338,6 +1349,7 @@ final class GameMovie: @unchecked Sendable {
     func push(_ sample: CMSampleBuffer, video: Bool) {
         guard !ended else { return }
         let pts = sample.presentationTimeStamp
+        guard pts.isNumeric, pts.seconds.isFinite else { return }
         if video && writer == nil {
             guard let image = sample.imageBuffer else { return }
             let width = CVPixelBufferGetWidth(image)
@@ -1374,7 +1386,9 @@ final class GameMovie: @unchecked Sendable {
         guard input.isReadyForMoreMediaData else { return }
         guard input.append(sample) else { fail(); return }
         if !video { hasAudio = true; return }
-        let second = Int(CMTimeSubtract(pts, first).seconds)
+        let elapsed = CMTimeSubtract(pts,first).seconds
+        guard elapsed.isFinite, elapsed >= 0, elapsed < 864000 else { return }
+        let second = Int(elapsed)
         if second != lastSecond, let image = sample.imageBuffer {
             lastSecond = second
             let size = CVPixelBufferGetHeight(image)
@@ -1692,8 +1706,15 @@ private final class PuckCue {
         let now = ProcessInfo.processInfo.systemUptime
         if now - time > 0.45 { reset() }
         time = now
-        for y in stride(from: dx, to: h-dx, by: step) {
-            for x in stride(from: dx, to: w-dx, by: step) {
+        guard GameRules.validTarget(group) else { reset(); return nil }
+        let gx = flip ? 1-group.x : group.x
+        let gy = flip ? group.y : 1-group.y
+        let left = max(dx,Int((gx-0.30)*CGFloat(w)))
+        let right = min(w-dx,Int((gx+0.30)*CGFloat(w))+1)
+        let top = max(dx,Int((gy-0.28)*CGFloat(h)))
+        let bottom = min(h-dx,Int((gy+0.28)*CGFloat(h))+1)
+        for y in stride(from: top, to: bottom, by: step) {
+            for x in stride(from: left, to: right, by: step) {
                 let k = y * row + x
                 guard bytes[k] < 85, bytes[k-dx] > 155, bytes[k+dx] > 155,
                       bytes[k-dy] > 155, bytes[k+dy] > 155, bytes[k+1] < 115 else { continue }
@@ -1776,10 +1797,11 @@ struct PlayEvidence: Codable, Sendable {
     let leftBound: Double
     let rightBound: Double
     func estimate() -> (point: CGPoint?, level: String) {
-        guard var point = group, players >= 2, agreement.isFinite,
+        guard var point = group, GameRules.validTarget(point), players >= 2, agreement.isFinite, drift.isFinite,
+              leftBound.isFinite, rightBound.isFinite, leftBound >= 0, rightBound <= 1,
               leftBound <= rightBound else { return (nil, "Low") }
         let strong = continuous && agreement >= 0.66 && (players >= 3 || puck != nil)
-        if let puck {
+        if let puck, GameRules.validTarget(puck) {
             point.x += max(-0.04, min(0.04, (puck.x-point.x)*0.20))
         }
         if continuous && agreement >= 0.60 {
